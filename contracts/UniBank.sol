@@ -6,6 +6,15 @@ pragma solidity ^0.8.26;
  * @title UniBank
  * @notice A simple bank contract for students to learn about deposits, withdrawals, 
  * interest rates, role-based access control, and reserve management.
+ *
+ * @dev TEAM 3 EXTENSION - Early withdrawal fee:
+ *  - The maturity period is 5 minutes (300 seconds) instead of 2 minutes.
+ *  - An owner/admin configures an early withdrawal fee between 0 and 10 000 BP.
+ *  - The fee is snapshotted into every deposit at the moment it is opened.
+ *  - Before the 300th second  : withdrawal allowed, NO interest, the fee
+ *                               (principal * feeBP / 10 000) is kept by the bank
+ *                               and added to totalReserves.
+ *  - From the 300th second on : principal + usual interest, NO fee.
  */
 contract UniBank {
     
@@ -19,8 +28,16 @@ contract UniBank {
     // Flag indicating whether the bank is active or not
     bool public active;
     
-    // Deposit lock period in minutes (constant: 2 minutes)
-    uint256 public constant DEPOSIT_LOCK_MINUTES = 2;
+    // Deposit maturity period in minutes (Team 3: 5 minutes = 300 seconds)
+    // Withdrawals before maturity are "early" and are charged a fee.
+    uint256 public constant DEPOSIT_LOCK_MINUTES = 5;
+    
+    // Upper bound of the early withdrawal fee in basis points (10 000 BP = 100%)
+    uint256 public constant MAX_EARLY_WITHDRAWAL_FEE_BP = 10000;
+    
+    // Current early withdrawal fee in basis points (100 BP = 1%)
+    // This applies only to NEW deposits (it is snapshotted at deposit time)
+    uint256 public earlyWithdrawalFeeBP;
     
     // Current interest rate per minute in basis points (100 BP = 1%)
     // This applies only to NEW deposits
@@ -48,6 +65,7 @@ contract UniBank {
         uint256 interestRateBPAtDeposit;   // Interest rate snapshot at deposit time
         uint256 maturityPeriodMinutes;     // Lock period in minutes before withdrawal allowed
         bool withdrawn;                    // Flag to prevent double withdrawals
+        uint256 earlyWithdrawalFeeBPAtDeposit; // Early withdrawal fee snapshot at deposit time
     }
     
     // ============================================
@@ -58,11 +76,15 @@ contract UniBank {
     event BankDeactivated();
     event ReserveAdded(address indexed from, uint256 amount, uint256 newTotalReserves);
     event InterestRateChanged(address indexed by, uint256 oldRateBP, uint256 newRateBP);
+    event EarlyWithdrawalFeeChanged(address indexed by, uint256 oldFeeBP, uint256 newFeeBP);
     event AdminAdded(address indexed account);
     event AdminRevoked(address indexed account);
     event UserWhitelisted(address indexed account);
     event UserRemoved(address indexed account);
     event DepositMade(address indexed account, uint256 indexed depositIndex, uint256 amount, uint256 rateBP, uint256 timestamp);
+    // Emitted (in addition to WithdrawalMade) only for withdrawals before maturity.
+    // fee is added to totalReserves; netPayout = principal - fee is sent to the user.
+    event EarlyWithdrawalFeeCharged(address indexed account, uint256 indexed depositIndex, uint256 feeBP, uint256 fee, uint256 netPayout, uint256 timestamp);
     event WithdrawalMade(address indexed account, uint256 indexed depositIndex, uint256 principal, uint256 interest, uint256 timestamp);
     
     // ============================================
@@ -120,6 +142,8 @@ contract UniBank {
         owner = msg.sender;
         active = false;
         interestRatePerMinuteBP = 0; // Initially 0%, owner must set it
+        earlyWithdrawalFeeBP = 0;    // Initially 0%, admin must set it
+        totalReserves = 0;           // Explicit initialization (default is 0)
     }
     
     // ============================================
@@ -186,6 +210,18 @@ contract UniBank {
     }
     
     /**
+     * @notice Set the early withdrawal fee for NEW deposits
+     * @param newFeeBP New fee in basis points, from 0 to 10 000 (100 BP = 1%)
+     * @dev Existing deposits keep the fee that was stored when they were opened
+     */
+    function setEarlyWithdrawalFeeBP(uint256 newFeeBP) external onlyOwnerOrAdmin {
+        require(newFeeBP <= MAX_EARLY_WITHDRAWAL_FEE_BP, "Fee must be between 0 and 10000 BP.");
+        uint256 oldFee = earlyWithdrawalFeeBP;
+        earlyWithdrawalFeeBP = newFeeBP;
+        emit EarlyWithdrawalFeeChanged(msg.sender, oldFee, newFeeBP);
+    }
+    
+    /**
      * @notice Add a user to the authorized users list
      * @param account Address to authorize
      */
@@ -213,7 +249,7 @@ contract UniBank {
     /**
      * @notice Deposit ETH into the bank
      * @dev User must be authorized and bank must be active
-     * Interest rate is captured at the time of deposit
+     * Interest rate and early withdrawal fee are captured at the time of deposit
      */
     function deposit() external payable onlyIfBankActive onlyAuthorizedUser {
         require(msg.value > 0, "Deposit amount must be greater than zero.");
@@ -224,7 +260,8 @@ contract UniBank {
             depositTimestamp: block.timestamp,
             interestRateBPAtDeposit: interestRatePerMinuteBP,
             maturityPeriodMinutes: DEPOSIT_LOCK_MINUTES,
-            withdrawn: false
+            withdrawn: false,
+            earlyWithdrawalFeeBPAtDeposit: earlyWithdrawalFeeBP
         });
         
         deposits[msg.sender].push(newDeposit);
@@ -234,9 +271,13 @@ contract UniBank {
     }
     
     /**
-     * @notice Withdraw a specific deposit with interest
+     * @notice Withdraw a specific deposit
      * @param depositIndex Index of the deposit to withdraw
-     * @dev Calculates interest based on elapsed time and rate at deposit time
+     * @dev Two modes, decided by block.timestamp:
+     *  - EARLY  (timestamp < deposit time + 300 s): no interest; the stored fee
+     *    (principal * feeBP / 10 000) is withheld and added to totalReserves.
+     *  - MATURE (timestamp >= deposit time + 300 s): principal + interest at the
+     *    stored rate (whole minutes, also after maturity); no fee.
      */
     function withdrawDeposit(uint256 depositIndex) external onlyIfBankActive onlyAuthorizedUser {
         require(depositIndex < deposits[msg.sender].length, "Deposit does not exist.");
@@ -244,38 +285,41 @@ contract UniBank {
         DepositHistory storage userDeposit = deposits[msg.sender][depositIndex];
         require(!userDeposit.withdrawn, "Deposit already withdrawn.");
         
-        // Check if deposit has matured using the stored maturity period
-        uint256 maturityTime = userDeposit.depositTimestamp + (userDeposit.maturityPeriodMinutes * 60);
-        require(block.timestamp >= maturityTime, "Your deposit has not reached maturity.");
+        // Work out interest / fee / net payout for the current moment
+        (bool isEarly, uint256 interest, uint256 fee, uint256 payout) = _withdrawalBreakdown(userDeposit);
+        uint256 principal = userDeposit.amount;
         
-        // Calculate elapsed time in whole minutes
-        uint256 elapsedMinutes = (block.timestamp - userDeposit.depositTimestamp) / 60;
-        
-        // Calculate interest using the rate stored at deposit time
-        uint256 interest = calculateInterest(
-            userDeposit.amount, 
-            userDeposit.interestRateBPAtDeposit, 
-            elapsedMinutes
-        );
-        
-        // Check reserves are sufficient to cover interest
+        // Mature withdrawal: reserves must cover the interest (otherwise revert everything)
+        // Early withdrawal: interest is 0, so this check always passes
         require(totalReserves >= interest, "Insufficient reserves to cover interest.");
         
-        uint256 principal = userDeposit.amount;
-        uint256 totalPayout = principal + interest;
-        
         // Check contract has sufficient balance
-        require(address(this).balance >= totalPayout, "Insufficient contract balance.");
+        require(address(this).balance >= payout, "Insufficient contract balance.");
         
-        // Effects: Mark as withdrawn and update reserves BEFORE transfer
+        // Effects: mark as withdrawn and update reserves BEFORE transfer
         userDeposit.withdrawn = true;
-        totalReserves -= interest;
+        if (isEarly) {
+            // The withheld fee stays in the contract and becomes part of the reserves
+            totalReserves += fee;
+        } else {
+            totalReserves -= interest;
+        }
         
-        // Interaction: Transfer funds
-        (bool success, ) = payable(msg.sender).call{value: totalPayout}("");
+        // Interaction: transfer funds
+        (bool success, ) = payable(msg.sender).call{value: payout}("");
         require(success, "Transfer failed.");
         
         emit WithdrawalMade(msg.sender, depositIndex, principal, interest, block.timestamp);
+        if (isEarly) {
+            emit EarlyWithdrawalFeeCharged(
+                msg.sender,
+                depositIndex,
+                userDeposit.earlyWithdrawalFeeBPAtDeposit,
+                fee,
+                payout,
+                block.timestamp
+            );
+        }
     }
     
     // ============================================
@@ -316,6 +360,7 @@ contract UniBank {
      * @return interestRateBPAtDeposit Interest rate captured at deposit
      * @return maturityPeriodMinutes Lock period in minutes
      * @return withdrawn Whether deposit has been withdrawn
+     * @return earlyWithdrawalFeeBPAtDeposit Early withdrawal fee captured at deposit
      */
     function getDeposit(address user, uint256 depositIndex) 
         external 
@@ -325,7 +370,8 @@ contract UniBank {
             uint256 depositTimestamp,
             uint256 interestRateBPAtDeposit,
             uint256 maturityPeriodMinutes,
-            bool withdrawn
+            bool withdrawn,
+            uint256 earlyWithdrawalFeeBPAtDeposit
         ) 
     {
         require(depositIndex < deposits[user].length, "Deposit does not exist.");
@@ -335,15 +381,16 @@ contract UniBank {
             userDeposit.depositTimestamp,
             userDeposit.interestRateBPAtDeposit,
             userDeposit.maturityPeriodMinutes,
-            userDeposit.withdrawn
+            userDeposit.withdrawn,
+            userDeposit.earlyWithdrawalFeeBPAtDeposit
         );
     }
     
     /**
-     * @notice Preview the interest that would be earned if withdrawn now
+     * @notice Preview the interest that would be paid if withdrawn now
      * @param user Address of the user
      * @param depositIndex Index of the deposit
-     * @return Estimated interest in wei
+     * @return Estimated interest in wei (0 before maturity, because early withdrawals earn no interest)
      */
     function previewInterest(address user, uint256 depositIndex) external view returns (uint256) {
         require(depositIndex < deposits[user].length, "Deposit does not exist.");
@@ -351,17 +398,70 @@ contract UniBank {
         DepositHistory memory userDeposit = deposits[user][depositIndex];
         require(!userDeposit.withdrawn, "Deposit already withdrawn.");
         
-        uint256 elapsedMinutes = (block.timestamp - userDeposit.depositTimestamp) / 60;
-        return calculateInterest(
-            userDeposit.amount,
-            userDeposit.interestRateBPAtDeposit,
-            elapsedMinutes
-        );
+        (, uint256 interest, , ) = _withdrawalBreakdown(userDeposit);
+        return interest;
+    }
+    
+    /**
+     * @notice Preview the full outcome of withdrawing a deposit right now
+     * @param user Address of the user
+     * @param depositIndex Index of the deposit
+     * @return isEarly True if the deposit has not reached maturity yet
+     * @return interest Interest that would be paid (0 if early)
+     * @return fee Early withdrawal fee that would be withheld (0 if matured)
+     * @return netPayout Amount of wei that would be sent to the user
+     */
+    function previewWithdrawal(address user, uint256 depositIndex)
+        external
+        view
+        returns (bool isEarly, uint256 interest, uint256 fee, uint256 netPayout)
+    {
+        require(depositIndex < deposits[user].length, "Deposit does not exist.");
+        
+        DepositHistory memory userDeposit = deposits[user][depositIndex];
+        require(!userDeposit.withdrawn, "Deposit already withdrawn.");
+        
+        return _withdrawalBreakdown(userDeposit);
     }
     
     // ============================================
     // INTERNAL HELPER FUNCTIONS
     // ============================================
+    
+    /**
+     * @notice Compute how a deposit would be settled at the current block timestamp
+     * @param userDeposit The deposit record
+     * @return isEarly True if block.timestamp is before deposit time + maturity period
+     * @return interest Interest owed (0 if early)
+     * @return fee Early withdrawal fee withheld (0 if matured)
+     * @return payout Wei actually sent to the user
+     * @dev Early:  fee = principal * feeBP / 10 000 (rounded down), payout = principal - fee
+     *      Mature: interest = principal * rateBP / 10 000 * whole minutes, payout = principal + interest
+     *      The boundary is inclusive: at exactly the 300th second the deposit is mature.
+     */
+    function _withdrawalBreakdown(DepositHistory memory userDeposit)
+        internal
+        view
+        returns (bool isEarly, uint256 interest, uint256 fee, uint256 payout)
+    {
+        uint256 maturityTime = userDeposit.depositTimestamp + (userDeposit.maturityPeriodMinutes * 60);
+        
+        if (block.timestamp < maturityTime) {
+            // Early withdrawal: no interest, fee is withheld from the principal
+            isEarly = true;
+            fee = (userDeposit.amount * userDeposit.earlyWithdrawalFeeBPAtDeposit) / 10000;
+            payout = userDeposit.amount - fee;
+        } else {
+            // Mature withdrawal: whole elapsed minutes (also counts minutes after maturity)
+            uint256 elapsedMinutes = (block.timestamp - userDeposit.depositTimestamp) / 60;
+            interest = calculateInterest(
+                userDeposit.amount,
+                userDeposit.interestRateBPAtDeposit,
+                elapsedMinutes
+            );
+            payout = userDeposit.amount + interest;
+        }
+    }
     
     /**
      * @notice Calculate interest for a deposit

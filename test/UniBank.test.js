@@ -1,3 +1,16 @@
+/**
+ * UniBank test suite - extended for TEAM 3 (early withdrawal fee).
+ *
+ * Baseline expectations that CHANGE in the Team 3 variant (marked "TEAM 3 CHANGE" below):
+ *  1. DEPOSIT_LOCK_MINUTES is 5 (was 2)                         -> deployment + snapshot tests
+ *  2. getDeposit() has a 6th value (early fee snapshot); maturityPeriodMinutes is 5
+ *  3. Withdrawing before maturity is NOT rejected any more: it is allowed, pays no
+ *     interest and withholds the fee -> "before maturity" test now checks that behaviour
+ *  4. Tests that withdrew after exactly 2 minutes and expected interest now wait 5 minutes,
+ *     because before the 300th second the interest is 0
+ * Everything else (roles, reserves, rate snapshot, double-withdrawal, security) is unchanged.
+ * The new Team 3 tests are in the section "Team 3: Early Withdrawal Fee" at the end of the file.
+ */
 const { expect } = require("chai");
 const { ethers } = require("hardhat");
 const { time } = require("@nomicfoundation/hardhat-network-helpers");
@@ -45,9 +58,10 @@ describe("UniBank Contract - Complete Test Suite", function () {
       console.log("    ✅ Initial interest rate: 0 BP");
     });
 
-    it("Should have deposit lock period of 2 minutes", async function () {
-      expect(await uniBank.DEPOSIT_LOCK_MINUTES()).to.equal(2);
-      console.log("    ✅ Deposit lock: 2 minutes");
+    // TEAM 3 CHANGE: maturity is 5 minutes (300 s) instead of 2
+    it("Should have deposit lock period of 5 minutes", async function () {
+      expect(await uniBank.DEPOSIT_LOCK_MINUTES()).to.equal(5);
+      console.log("    ✅ Deposit lock: 5 minutes");
     });
   });
 
@@ -242,7 +256,7 @@ describe("UniBank Contract - Complete Test Suite", function () {
       const [amount, timestamp, rate, maturityPeriod, withdrawn] = await uniBank.getDeposit(user1.address, 0);
       
       expect(rate).to.equal(100);
-      expect(maturityPeriod).to.equal(2); // 2 minutes
+      expect(maturityPeriod).to.equal(5); // TEAM 3 CHANGE: 5 minutes
       expect(withdrawn).to.equal(false);
       console.log(`    ✅ Deposit captured rate: ${rate} BP, maturity: ${maturityPeriod} minutes`);
     });
@@ -263,8 +277,8 @@ describe("UniBank Contract - Complete Test Suite", function () {
       
       expect(rate1).to.equal(100);
       expect(rate2).to.equal(200);
-      expect(maturity1).to.equal(2);
-      expect(maturity2).to.equal(2);
+      expect(maturity1).to.equal(5); // TEAM 3 CHANGE: 5 minutes
+      expect(maturity2).to.equal(5);
       console.log(`    ✅ Deposit 0: ${rate1} BP, Deposit 1: ${rate2} BP`);
     });
 
@@ -327,13 +341,19 @@ describe("UniBank Contract - Complete Test Suite", function () {
     });
 
     it("Should emit WithdrawalMade event with correct values", async function () {
-      await time.increase(3 * 60); // 3 minutes
+      // TEAM 3 CHANGE: wait 5 minutes (was 3), earlier withdrawals earn no interest
+      await time.increase(5 * 60);
       
-      // Expected: 1 ETH * 100 BP / 10000 * 3 = 0.03 ETH interest
-      const expectedInterest = toWei(0.03);
+      // Expected: 1 ETH * 100 BP / 10000 * 5 = 0.05 ETH interest
+      const expectedInterest = toWei(0.05);
       
-      await expect(uniBank.connect(user1).withdrawDeposit(0))
-        .to.emit(uniBank, "WithdrawalMade");
+      const tx = await uniBank.connect(user1).withdrawDeposit(0);
+      const receipt = await tx.wait();
+      const block = await ethers.provider.getBlock(receipt.blockNumber);
+      
+      await expect(tx)
+        .to.emit(uniBank, "WithdrawalMade")
+        .withArgs(user1.address, 0, toWei(1), expectedInterest, block.timestamp);
       
       console.log("    ✅ WithdrawalMade event emitted correctly");
     });
@@ -342,11 +362,11 @@ describe("UniBank Contract - Complete Test Suite", function () {
       // Change rate after deposit
       await uniBank.setInterestRatePerMinuteBP(500); // 5% per minute
       
-      // Wait 2 minutes
-      await time.increase(2 * 60);
+      // TEAM 3 CHANGE: wait 5 minutes (was 2) - the deposit must be mature to earn interest
+      await time.increase(5 * 60);
       
       // Should still use old rate (100 BP)
-      // Expected: 1 ETH * 100 BP / 10000 * 2 = 0.02 ETH
+      // Expected: 1 ETH * 100 BP / 10000 * 5 = 0.05 ETH
       const balanceBefore = await ethers.provider.getBalance(user1.address);
       
       const tx = await uniBank.connect(user1).withdrawDeposit(0);
@@ -356,16 +376,26 @@ describe("UniBank Contract - Complete Test Suite", function () {
       const balanceAfter = await ethers.provider.getBalance(user1.address);
       const actualReceived = balanceAfter - balanceBefore + gasUsed;
       
-      // Should be ~1.02 ETH, not 1.10 ETH
-      expect(actualReceived).to.be.closeTo(toWei(1.02), toWei(0.001));
+      // Should be ~1.05 ETH, not 1.25 ETH (5 minutes at the current 500 BP)
+      expect(actualReceived).to.be.closeTo(toWei(1.05), toWei(0.001));
       console.log(`    ✅ Used original rate: ${fromWei(actualReceived)} ETH`);
     });
 
-    it("Should not allow withdrawal before maturity", async function () {
-      await expect(
-        uniBank.connect(user1).withdrawDeposit(0)
-      ).to.be.revertedWith("Your deposit has not reached maturity.");
-      console.log("    ✅ Cannot withdraw before 2 minutes");
+    // TEAM 3 CHANGE: the base contract rejected withdrawals before maturity.
+    // In Team 3 they are allowed: no interest, the fee (0 BP by default here) is withheld.
+    it("Should allow withdrawal before maturity without interest", async function () {
+      const reservesBefore = await uniBank.totalReserves();
+      const balanceBefore = await ethers.provider.getBalance(user1.address);
+      
+      const tx = await uniBank.connect(user1).withdrawDeposit(0);
+      const receipt = await tx.wait();
+      const gasUsed = receipt.gasUsed * receipt.gasPrice;
+      const balanceAfter = await ethers.provider.getBalance(user1.address);
+      
+      // Fee is 0 BP in this describe block, so exactly the principal comes back
+      expect(balanceAfter - balanceBefore + gasUsed).to.equal(toWei(1));
+      expect(await uniBank.totalReserves()).to.equal(reservesBefore);
+      console.log("    ✅ Early withdrawal: principal only, no interest");
     });
 
     it("Should decrease reserves by interest amount", async function () {
@@ -567,6 +597,728 @@ describe("UniBank Contract - Complete Test Suite", function () {
       console.log(`    ✅ Step 14: Final reserves: ${fromWei(finalReserves)} ETH`);
       
       console.log("\n    🎉 Complete integration test passed!\n");
+    });
+  });
+
+  // ==========================================================================
+  // TEAM 3 EXTENSION: Early withdrawal fee (5-minute maturity)
+  // --------------------------------------------------------------------------
+  // Rules covered (see DT-Zadanie-2026.pdf, Team 3):
+  //  - maturity is 5 minutes (300 s) instead of 2
+  //  - admin/owner sets the fee in 0..10 000 BP; it is snapshotted per deposit
+  //  - before the 300th second: no interest, fee = principal * feeBP / 10 000
+  //    is withheld and added to totalReserves
+  //  - from the 300th second (inclusive): principal + usual interest, no fee
+  //  - previewInterest returns 0 for early withdrawals
+  //
+  // Exact boundary checks use time.setNextBlockTimestamp, so the withdrawal
+  // transaction is mined with block.timestamp = depositTimestamp + offset.
+  // ==========================================================================
+  describe("🎓 Team 3: Early Withdrawal Fee (5-minute maturity)", function () {
+    const RATE_BP = 100; // 1% per minute
+    const FEE_BP = 500;  // 5% early withdrawal fee
+
+    // Reference formulas (integer math, rounds down - same as the contract)
+    const feeOf = (principal, feeBP) => (BigInt(principal) * BigInt(feeBP)) / 10000n;
+    const interestOf = (principal, rateBP, wholeMinutes) =>
+      ((BigInt(principal) * BigInt(rateBP)) / 10000n) * BigInt(wholeMinutes);
+
+    const depositTimestamp = async (user, index) => {
+      const d = await uniBank.getDeposit(user.address, index);
+      return Number(d.depositTimestamp);
+    };
+
+    // Withdraw deposit `index` exactly `offsetSeconds` after it was opened.
+    // `received` is the real wallet delta with the gas cost added back.
+    const withdrawAt = async (user, index, offsetSeconds) => {
+      const timestamp = (await depositTimestamp(user, index)) + offsetSeconds;
+      await time.setNextBlockTimestamp(timestamp);
+
+      const balanceBefore = await ethers.provider.getBalance(user.address);
+      const tx = await uniBank.connect(user).withdrawDeposit(index);
+      const receipt = await tx.wait();
+      const gasCost = receipt.gasUsed * receipt.gasPrice;
+      const balanceAfter = await ethers.provider.getBalance(user.address);
+
+      return { tx, receipt, timestamp, gasUsed: receipt.gasUsed, received: balanceAfter - balanceBefore + gasCost };
+    };
+
+    // Solvency invariant: contract balance = reserves + still-open principals
+    const expectSolvency = async (outstandingPrincipal) => {
+      const balance = await ethers.provider.getBalance(await uniBank.getAddress());
+      const reserves = await uniBank.totalReserves();
+      expect(balance - reserves).to.equal(outstandingPrincipal);
+    };
+
+    beforeEach(async function () {
+      await uniBank.setBankStatus(true);
+      await uniBank.addAdmin(admin.address);
+      await uniBank.connect(admin).addAuthorizedUser(user1.address);
+      await uniBank.connect(admin).addAuthorizedUser(user2.address);
+      await uniBank.connect(admin).setInterestRatePerMinuteBP(RATE_BP);
+      await uniBank.connect(admin).setEarlyWithdrawalFeeBP(FEE_BP);
+      // NOTE: reserves are NOT added here, tests add them explicitly when needed
+    });
+
+    // ------------------------------------------------------------------------
+    describe("Configuration and constants", function () {
+      it("Should have a 5-minute deposit lock and a 10 000 BP fee cap", async function () {
+        expect(await uniBank.DEPOSIT_LOCK_MINUTES()).to.equal(5);
+        expect(await uniBank.MAX_EARLY_WITHDRAWAL_FEE_BP()).to.equal(10000);
+        console.log("    ✅ Lock: 5 minutes, max fee: 10000 BP");
+      });
+
+      it("Should start with a fee of 0 BP on a fresh contract", async function () {
+        const UniBank = await ethers.getContractFactory("UniBank");
+        const fresh = await UniBank.deploy();
+        await fresh.waitForDeployment();
+        expect(await fresh.earlyWithdrawalFeeBP()).to.equal(0);
+        console.log("    ✅ Initial fee: 0 BP");
+      });
+    });
+
+    // ------------------------------------------------------------------------
+    describe("Fee management: setEarlyWithdrawalFeeBP", function () {
+      it("Should let the owner set the fee and emit EarlyWithdrawalFeeChanged", async function () {
+        await expect(uniBank.setEarlyWithdrawalFeeBP(750))
+          .to.emit(uniBank, "EarlyWithdrawalFeeChanged")
+          .withArgs(owner.address, FEE_BP, 750);
+        expect(await uniBank.earlyWithdrawalFeeBP()).to.equal(750);
+        console.log("    ✅ Owner changed fee 500 -> 750 BP");
+      });
+
+      it("Should let an admin set the fee", async function () {
+        await expect(uniBank.connect(admin).setEarlyWithdrawalFeeBP(1000))
+          .to.emit(uniBank, "EarlyWithdrawalFeeChanged")
+          .withArgs(admin.address, FEE_BP, 1000);
+        expect(await uniBank.earlyWithdrawalFeeBP()).to.equal(1000);
+        console.log("    ✅ Admin changed fee 500 -> 1000 BP");
+      });
+
+      it("Should not let regular or unauthorized users set the fee", async function () {
+        await expect(
+          uniBank.connect(user1).setEarlyWithdrawalFeeBP(100)
+        ).to.be.revertedWith("Only owner or admin can execute this.");
+        await expect(
+          uniBank.connect(unauthorized).setEarlyWithdrawalFeeBP(100)
+        ).to.be.revertedWith("Only owner or admin can execute this.");
+        expect(await uniBank.earlyWithdrawalFeeBP()).to.equal(FEE_BP);
+        console.log("    ✅ Non-admins cannot set the fee");
+      });
+
+      it("Should not let a revoked admin set the fee", async function () {
+        await uniBank.revokeAdmin(admin.address);
+        await expect(
+          uniBank.connect(admin).setEarlyWithdrawalFeeBP(100)
+        ).to.be.revertedWith("Only owner or admin can execute this.");
+        console.log("    ✅ Revoked admin cannot set the fee");
+      });
+
+      it("Should accept the boundary values 0 and 10000 BP", async function () {
+        await uniBank.connect(admin).setEarlyWithdrawalFeeBP(0);
+        expect(await uniBank.earlyWithdrawalFeeBP()).to.equal(0);
+        await uniBank.connect(admin).setEarlyWithdrawalFeeBP(10000);
+        expect(await uniBank.earlyWithdrawalFeeBP()).to.equal(10000);
+        console.log("    ✅ Fee boundaries 0 and 10000 BP accepted");
+      });
+
+      it("Should reject fees above 10000 BP and keep the old fee", async function () {
+        await expect(
+          uniBank.connect(admin).setEarlyWithdrawalFeeBP(10001)
+        ).to.be.revertedWith("Fee must be between 0 and 10000 BP.");
+        await expect(
+          uniBank.connect(admin).setEarlyWithdrawalFeeBP(ethers.MaxUint256)
+        ).to.be.revertedWith("Fee must be between 0 and 10000 BP.");
+        expect(await uniBank.earlyWithdrawalFeeBP()).to.equal(FEE_BP);
+        console.log("    ✅ Fee above 10000 BP rejected");
+      });
+
+      it("Should report the previous fee in each change event", async function () {
+        await expect(uniBank.setEarlyWithdrawalFeeBP(100))
+          .to.emit(uniBank, "EarlyWithdrawalFeeChanged").withArgs(owner.address, FEE_BP, 100);
+        await expect(uniBank.setEarlyWithdrawalFeeBP(200))
+          .to.emit(uniBank, "EarlyWithdrawalFeeChanged").withArgs(owner.address, 100, 200);
+        console.log("    ✅ Old/new fee reported correctly");
+      });
+
+      it("Should not change the interest rate when the fee changes (and vice versa)", async function () {
+        await uniBank.setEarlyWithdrawalFeeBP(1234);
+        expect(await uniBank.interestRatePerMinuteBP()).to.equal(RATE_BP);
+        await uniBank.setInterestRatePerMinuteBP(300);
+        expect(await uniBank.earlyWithdrawalFeeBP()).to.equal(1234);
+        console.log("    ✅ Fee and rate are independent settings");
+      });
+    });
+
+    // ------------------------------------------------------------------------
+    describe("Fee snapshot at deposit time", function () {
+      it("Should store the current fee, rate and 5-minute maturity in the deposit", async function () {
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+        const d = await uniBank.getDeposit(user1.address, 0);
+
+        expect(d.amount).to.equal(toWei(1));
+        expect(d.interestRateBPAtDeposit).to.equal(RATE_BP);
+        expect(d.maturityPeriodMinutes).to.equal(5);
+        expect(d.withdrawn).to.equal(false);
+        expect(d.earlyWithdrawalFeeBPAtDeposit).to.equal(FEE_BP);
+        console.log(`    ✅ Snapshot: rate ${d.interestRateBPAtDeposit} BP, fee ${d.earlyWithdrawalFeeBPAtDeposit} BP, lock ${d.maturityPeriodMinutes} min`);
+      });
+
+      it("Should still emit DepositMade with the base arguments", async function () {
+        const tx = await uniBank.connect(user1).deposit({ value: toWei(1) });
+        const receipt = await tx.wait();
+        const block = await ethers.provider.getBlock(receipt.blockNumber);
+        await expect(tx)
+          .to.emit(uniBank, "DepositMade")
+          .withArgs(user1.address, 0, toWei(1), RATE_BP, block.timestamp);
+        console.log("    ✅ DepositMade unchanged");
+      });
+
+      it("Should not change the fee of existing deposits when the fee changes", async function () {
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+        await uniBank.connect(admin).setEarlyWithdrawalFeeBP(1000);
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+
+        const d0 = await uniBank.getDeposit(user1.address, 0);
+        const d1 = await uniBank.getDeposit(user1.address, 1);
+        expect(d0.earlyWithdrawalFeeBPAtDeposit).to.equal(500);
+        expect(d1.earlyWithdrawalFeeBPAtDeposit).to.equal(1000);
+        console.log("    ✅ Deposit 0: 500 BP, Deposit 1: 1000 BP");
+      });
+
+      it("Should snapshot fee and rate independently", async function () {
+        await uniBank.connect(user1).deposit({ value: toWei(1) });   // rate 100, fee 500
+        await uniBank.setInterestRatePerMinuteBP(300);
+        await uniBank.setEarlyWithdrawalFeeBP(0);
+        await uniBank.connect(user1).deposit({ value: toWei(1) });   // rate 300, fee 0
+
+        const d0 = await uniBank.getDeposit(user1.address, 0);
+        const d1 = await uniBank.getDeposit(user1.address, 1);
+        expect([d0.interestRateBPAtDeposit, d0.earlyWithdrawalFeeBPAtDeposit]).to.deep.equal([100n, 500n]);
+        expect([d1.interestRateBPAtDeposit, d1.earlyWithdrawalFeeBPAtDeposit]).to.deep.equal([300n, 0n]);
+        console.log("    ✅ (rate, fee) pairs: (100, 500) and (300, 0)");
+      });
+    });
+
+    // ------------------------------------------------------------------------
+    describe("Early withdrawal (before the 300th second)", function () {
+      it("Should pay 0.95 ETH at the 299th second and 1.05 ETH at the 300th (assignment check)", async function () {
+        await uniBank.addReserves({ value: toWei(10) });
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+        const reservesStart = await uniBank.totalReserves();
+
+        // Deposit 0 at 299 s -> early: 1 ETH - 5% fee, no interest
+        const early = await withdrawAt(user1, 0, 299);
+        expect(early.received).to.equal(toWei(0.95));
+        expect(await uniBank.totalReserves()).to.equal(reservesStart + toWei(0.05));
+        console.log(`    ✅ 299 s: received ${fromWei(early.received)} ETH (gas used: ${early.gasUsed})`);
+
+        // Deposit 1 at 300 s -> mature: 1 ETH + 5 minutes * 1% = 1.05 ETH, no fee
+        const mature = await withdrawAt(user1, 1, 300);
+        expect(mature.received).to.equal(toWei(1.05));
+        expect(await uniBank.totalReserves()).to.equal(reservesStart); // +0.05 fee, -0.05 interest
+        console.log(`    ✅ 300 s: received ${fromWei(mature.received)} ETH (gas used: ${mature.gasUsed})`);
+
+        await expectSolvency(0n);
+      });
+
+      it("Should emit WithdrawalMade (interest 0) and EarlyWithdrawalFeeCharged with correct values", async function () {
+        await uniBank.connect(user1).deposit({ value: toWei(2) });
+        const { tx, timestamp } = await withdrawAt(user1, 0, 120);
+
+        await expect(tx)
+          .to.emit(uniBank, "WithdrawalMade")
+          .withArgs(user1.address, 0, toWei(2), 0, timestamp);
+        await expect(tx)
+          .to.emit(uniBank, "EarlyWithdrawalFeeCharged")
+          .withArgs(user1.address, 0, FEE_BP, toWei(0.1), toWei(1.9), timestamp);
+        console.log("    ✅ Events: fee 0.1 ETH, net payout 1.9 ETH, interest 0");
+      });
+
+      it("Should pay no interest even after several whole minutes (4 min 59 s)", async function () {
+        await uniBank.addReserves({ value: toWei(10) });
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+
+        // 299 s = 4 whole minutes: a mature deposit would earn 0.04 ETH, an early one earns 0
+        const { received, tx, timestamp } = await withdrawAt(user1, 0, 299);
+        expect(received).to.equal(toWei(0.95));
+        await expect(tx).to.emit(uniBank, "WithdrawalMade").withArgs(user1.address, 0, toWei(1), 0, timestamp);
+        console.log("    ✅ No interest in the 4th minute");
+      });
+
+      it("Should add exactly the fee to the reserves and reduce the balance by the net payout", async function () {
+        await uniBank.addReserves({ value: toWei(10) });
+        await uniBank.connect(user1).deposit({ value: toWei(4) });
+
+        const reservesBefore = await uniBank.totalReserves();
+        const balanceBefore = await uniBank.getEthBalance();
+
+        const { received } = await withdrawAt(user1, 0, 60);
+        const fee = feeOf(toWei(4), FEE_BP); // 0.2 ETH
+
+        expect(fee).to.equal(toWei(0.2));
+        expect(received).to.equal(toWei(4) - fee);
+        expect(await uniBank.totalReserves()).to.equal(reservesBefore + fee);
+        expect(await uniBank.getEthBalance()).to.equal(balanceBefore - received);
+        await expectSolvency(0n);
+        console.log(`    ✅ Reserves +${fromWei(fee)} ETH, balance -${fromWei(received)} ETH`);
+      });
+
+      it("Should return the full principal when the fee is 0 BP (and still flag it as early)", async function () {
+        await uniBank.setEarlyWithdrawalFeeBP(0);
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+
+        const { received, tx, timestamp } = await withdrawAt(user1, 0, 30);
+        expect(received).to.equal(toWei(1));
+        expect(await uniBank.totalReserves()).to.equal(0);
+        await expect(tx)
+          .to.emit(uniBank, "EarlyWithdrawalFeeCharged")
+          .withArgs(user1.address, 0, 0, 0, toWei(1), timestamp);
+        console.log("    ✅ Fee 0 BP: full principal returned");
+      });
+
+      it("Should pay nothing back when the fee is 10000 BP (100%)", async function () {
+        await uniBank.setEarlyWithdrawalFeeBP(10000);
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+
+        const { received } = await withdrawAt(user1, 0, 30);
+        expect(received).to.equal(0);
+        expect(await uniBank.totalReserves()).to.equal(toWei(1));
+        await expectSolvency(0n);
+        console.log("    ✅ Fee 10000 BP: whole principal moved to reserves");
+      });
+
+      it("Should round the fee down (integer math)", async function () {
+        // 12345 wei * 333 BP / 10000 = 411.0885 -> 411
+        await uniBank.setEarlyWithdrawalFeeBP(333);
+        await uniBank.connect(user2).deposit({ value: 12345 });
+        const a = await withdrawAt(user2, 0, 30);
+        expect(a.received).to.equal(12345n - 411n);
+        expect(await uniBank.totalReserves()).to.equal(411n);
+
+        // 999 wei * 1 BP / 10000 = 0.0999 -> 0 (no fee at all)
+        await uniBank.setEarlyWithdrawalFeeBP(1);
+        await uniBank.connect(user2).deposit({ value: 999 });
+        const b = await withdrawAt(user2, 1, 30);
+        expect(b.received).to.equal(999n);
+        expect(await uniBank.totalReserves()).to.equal(411n);
+        console.log("    ✅ Fee rounds down: 411 wei and 0 wei");
+      });
+
+      it("Should use the fee stored at deposit time, not the current fee", async function () {
+        await uniBank.connect(user1).deposit({ value: toWei(1) }); // fee 500
+        await uniBank.connect(admin).setEarlyWithdrawalFeeBP(9000);
+
+        const { received } = await withdrawAt(user1, 0, 60);
+        expect(received).to.equal(toWei(0.95)); // not 0.10 ETH
+        console.log(`    ✅ Used stored fee: ${fromWei(received)} ETH (current fee is 9000 BP)`);
+      });
+
+      it("Should allow early withdrawal with zero reserves (no interest is owed)", async function () {
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+        expect(await uniBank.totalReserves()).to.equal(0);
+
+        const { received } = await withdrawAt(user1, 0, 45);
+        expect(received).to.equal(toWei(0.95));
+        expect(await uniBank.totalReserves()).to.equal(toWei(0.05)); // the fee seeds the reserves
+        console.log("    ✅ Early withdrawal works without reserves");
+      });
+
+      it("Should allow early withdrawal even when reserves could not pay the mature interest", async function () {
+        await uniBank.addReserves({ value: toWei(0.01) }); // far below the 0.05 ETH interest at maturity
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+
+        const { received } = await withdrawAt(user1, 0, 200);
+        expect(received).to.equal(toWei(0.95));
+        console.log("    ✅ Early withdrawal not blocked by low reserves");
+      });
+
+      it("Should only touch the withdrawn deposit and leave the others open", async function () {
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+        await uniBank.connect(user1).deposit({ value: toWei(2) });
+        await uniBank.connect(user2).deposit({ value: toWei(3) });
+
+        await withdrawAt(user1, 0, 60);
+
+        const d0 = await uniBank.getDeposit(user1.address, 0);
+        const d1 = await uniBank.getDeposit(user1.address, 1);
+        const other = await uniBank.getDeposit(user2.address, 0);
+        expect(d0.withdrawn).to.equal(true);
+        expect(d1.withdrawn).to.equal(false);
+        expect(d1.amount).to.equal(toWei(2));
+        expect(other.withdrawn).to.equal(false);
+        expect(other.amount).to.equal(toWei(3));
+        await expectSolvency(toWei(5));
+        console.log("    ✅ Other deposits untouched, outstanding principal 5 ETH");
+      });
+
+      it("Should not allow a second payout after an early withdrawal", async function () {
+        await uniBank.addReserves({ value: toWei(10) });
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+        await withdrawAt(user1, 0, 60);
+
+        const reservesBefore = await uniBank.totalReserves();
+        const balanceBefore = await uniBank.getEthBalance();
+
+        // Immediately after
+        await expect(
+          uniBank.connect(user1).withdrawDeposit(0)
+        ).to.be.revertedWith("Deposit already withdrawn.");
+
+        // ... and also after the deposit would have matured (no interest payout either)
+        await time.increase(10 * 60);
+        await expect(
+          uniBank.connect(user1).withdrawDeposit(0)
+        ).to.be.revertedWith("Deposit already withdrawn.");
+
+        expect(await uniBank.totalReserves()).to.equal(reservesBefore);
+        expect(await uniBank.getEthBalance()).to.equal(balanceBefore);
+        console.log("    ✅ No repeated payout, before or after maturity");
+      });
+
+      it("Should keep the base access rules for early withdrawals", async function () {
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+
+        // Wrong index / not the owner of the deposit
+        await expect(
+          uniBank.connect(user1).withdrawDeposit(1)
+        ).to.be.revertedWith("Deposit does not exist.");
+        await expect(
+          uniBank.connect(user2).withdrawDeposit(0)
+        ).to.be.revertedWith("Deposit does not exist.");
+
+        // Removed from the whitelist
+        await uniBank.removeAuthorizedUser(user1.address);
+        await expect(
+          uniBank.connect(user1).withdrawDeposit(0)
+        ).to.be.revertedWith("User is not authorized.");
+        await uniBank.addAuthorizedUser(user1.address);
+
+        // Bank deactivated
+        await uniBank.setBankStatus(false);
+        await expect(
+          uniBank.connect(user1).withdrawDeposit(0)
+        ).to.be.revertedWith("Bank is not active.");
+
+        // Nothing was paid out during the failed attempts
+        const d = await uniBank.getDeposit(user1.address, 0);
+        expect(d.withdrawn).to.equal(false);
+        console.log("    ✅ Index, whitelist and bank-status checks still apply");
+      });
+    });
+
+    // ------------------------------------------------------------------------
+    describe("Mature withdrawal (from the 300th second, inclusive)", function () {
+      beforeEach(async function () {
+        await uniBank.addReserves({ value: toWei(10) });
+      });
+
+      it("Should treat exactly 300 s as mature: principal + interest, no fee (even at 10000 BP)", async function () {
+        await uniBank.setEarlyWithdrawalFeeBP(10000);
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+        const reservesBefore = await uniBank.totalReserves();
+
+        const { received, tx, timestamp } = await withdrawAt(user1, 0, 300);
+        expect(received).to.equal(toWei(1.05));
+        await expect(tx)
+          .to.emit(uniBank, "WithdrawalMade")
+          .withArgs(user1.address, 0, toWei(1), toWei(0.05), timestamp);
+        await expect(tx).to.not.emit(uniBank, "EarlyWithdrawalFeeCharged");
+        expect(await uniBank.totalReserves()).to.equal(reservesBefore - toWei(0.05));
+        console.log("    ✅ 300 s: 1.05 ETH, no fee event");
+      });
+
+      it("Should switch from fee to interest between the 299th and the 300th second", async function () {
+        await uniBank.setEarlyWithdrawalFeeBP(10000); // makes the difference impossible to miss
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+
+        const at299 = await withdrawAt(user1, 0, 299);
+        const at300 = await withdrawAt(user1, 1, 300);
+        expect(at299.received).to.equal(0);
+        expect(at300.received).to.equal(toWei(1.05));
+        console.log("    ✅ 299 s: 0 ETH (100% fee), 300 s: 1.05 ETH");
+      });
+
+      it("Should keep accruing interest per whole minute after maturity", async function () {
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+
+        const at479 = await withdrawAt(user1, 0, 479); // 7 whole minutes
+        const at480 = await withdrawAt(user1, 1, 480); // 8 whole minutes
+        expect(at479.received).to.equal(toWei(1) + interestOf(toWei(1), RATE_BP, 7));
+        expect(at480.received).to.equal(toWei(1) + interestOf(toWei(1), RATE_BP, 8));
+        expect(at479.received).to.equal(toWei(1.07));
+        expect(at480.received).to.equal(toWei(1.08));
+        console.log("    ✅ 7:59 -> 1.07 ETH, 8:00 -> 1.08 ETH");
+      });
+
+      it("Should use the interest rate stored at deposit time, not the current rate", async function () {
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+        await uniBank.setInterestRatePerMinuteBP(500);
+
+        const { received } = await withdrawAt(user1, 0, 300);
+        expect(received).to.equal(toWei(1.05)); // not 1.25
+        console.log("    ✅ Stored 100 BP used while the current rate is 500 BP");
+      });
+
+      it("Should decrease the reserves by the interest only (the fee does not apply)", async function () {
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+        const reservesBefore = await uniBank.totalReserves();
+
+        await withdrawAt(user1, 0, 360);
+        expect(await uniBank.totalReserves()).to.equal(reservesBefore - toWei(0.06));
+        await expectSolvency(0n);
+        console.log("    ✅ Reserves -0.06 ETH after 6 minutes");
+      });
+
+      it("Should round the per-minute interest down before multiplying by the minutes", async function () {
+        // 12345 wei * 100 / 10000 = 123.45 -> 123 per minute
+        await uniBank.connect(user2).deposit({ value: 12345 });
+        await uniBank.connect(user2).deposit({ value: 12345 });
+
+        const five = await withdrawAt(user2, 0, 300);
+        const six = await withdrawAt(user2, 1, 360);
+        expect(five.received).to.equal(12345n + 123n * 5n);
+        expect(six.received).to.equal(12345n + 123n * 6n);
+        console.log("    ✅ 123 wei per minute: 615 wei after 5 min, 738 wei after 6 min");
+      });
+
+      it("Should succeed when the reserves are exactly equal to the interest", async function () {
+        // Fresh contract state for an exact reserve figure
+        const UniBank = await ethers.getContractFactory("UniBank");
+        const bank = await UniBank.deploy();
+        await bank.waitForDeployment();
+        await bank.setBankStatus(true);
+        await bank.setInterestRatePerMinuteBP(RATE_BP);
+        await bank.addAuthorizedUser(user1.address);
+        await bank.addReserves({ value: toWei(0.05) });
+        await bank.connect(user1).deposit({ value: toWei(1) });
+
+        const [, ts] = await bank.getDeposit(user1.address, 0);
+        await time.setNextBlockTimestamp(Number(ts) + 300);
+        await bank.connect(user1).withdrawDeposit(0);
+
+        expect(await bank.totalReserves()).to.equal(0);
+        expect(await ethers.provider.getBalance(await bank.getAddress())).to.equal(0);
+        console.log("    ✅ Reserves exactly cover the interest");
+      });
+
+      it("Should revert the whole mature withdrawal when reserves are insufficient, then succeed after a top-up", async function () {
+        // 10 ETH from beforeEach is not what we want here: use a fresh contract
+        const UniBank = await ethers.getContractFactory("UniBank");
+        const bank = await UniBank.deploy();
+        await bank.waitForDeployment();
+        await bank.setBankStatus(true);
+        await bank.setInterestRatePerMinuteBP(RATE_BP);
+        await bank.addAuthorizedUser(user1.address);
+        await bank.addReserves({ value: toWei(0.04) });          // interest after 6 min = 0.06 ETH
+        await bank.connect(user1).deposit({ value: toWei(1) });
+
+        await time.increase(6 * 60);
+
+        const userBalanceBefore = await ethers.provider.getBalance(user1.address);
+        await expect(
+          bank.connect(user1).withdrawDeposit(0)
+        ).to.be.revertedWith("Insufficient reserves to cover interest.");
+
+        // Everything is unchanged
+        const d = await bank.getDeposit(user1.address, 0);
+        expect(d.withdrawn).to.equal(false);
+        expect(await bank.totalReserves()).to.equal(toWei(0.04));
+        expect(await ethers.provider.getBalance(await bank.getAddress())).to.equal(toWei(1.04));
+        // The reverted transaction is mined and costs gas, but nothing may be paid out to the user
+        expect(await ethers.provider.getBalance(user1.address)).to.be.lte(userBalanceBefore);
+
+        // After the owner tops up the reserves the same deposit can be withdrawn
+        await bank.addReserves({ value: toWei(1) });
+        const timestamp = Number(d.depositTimestamp) + 6 * 60 + 20;
+        await time.setNextBlockTimestamp(timestamp);
+        await expect(bank.connect(user1).withdrawDeposit(0))
+          .to.emit(bank, "WithdrawalMade")
+          .withArgs(user1.address, 0, toWei(1), toWei(0.06), timestamp);
+        console.log("    ✅ Reverted atomically, then paid 1.06 ETH after the top-up");
+      });
+
+      it("Should let fees collected from early exits count as reserves for later interest", async function () {
+        // The fee of one user's early exit is added to totalReserves and can pay another user's interest.
+        const UniBank = await ethers.getContractFactory("UniBank");
+        const bank = await UniBank.deploy();
+        await bank.waitForDeployment();
+        await bank.setBankStatus(true);
+        await bank.setInterestRatePerMinuteBP(RATE_BP);
+        await bank.setEarlyWithdrawalFeeBP(10000);
+        await bank.addAuthorizedUser(user1.address);
+        await bank.addAuthorizedUser(user2.address);
+
+        await bank.connect(user1).deposit({ value: toWei(1) });  // will leave early -> 1 ETH fee
+        await bank.connect(user2).deposit({ value: toWei(1) });  // will mature, needs 0.05 ETH interest
+
+        const [, ts1] = await bank.getDeposit(user1.address, 0);
+        await time.setNextBlockTimestamp(Number(ts1) + 30);
+        await bank.connect(user1).withdrawDeposit(0);
+        expect(await bank.totalReserves()).to.equal(toWei(1));
+
+        const [, ts2] = await bank.getDeposit(user2.address, 0);
+        await time.setNextBlockTimestamp(Number(ts2) + 300);
+        await bank.connect(user2).withdrawDeposit(0);
+        expect(await bank.totalReserves()).to.equal(toWei(0.95));
+        console.log("    ✅ Collected fee (1 ETH) became reserves and paid 0.05 ETH of interest");
+      });
+    });
+
+    // ------------------------------------------------------------------------
+    describe("Preview functions", function () {
+      beforeEach(async function () {
+        await uniBank.addReserves({ value: toWei(10) });
+        await uniBank.connect(user1).deposit({ value: toWei(1) });
+      });
+
+      it("Should return 0 from previewInterest while the deposit is early", async function () {
+        const ts = await depositTimestamp(user1, 0);
+
+        await time.increaseTo(ts + 60);
+        expect(await uniBank.previewInterest(user1.address, 0)).to.equal(0);
+
+        await time.increaseTo(ts + 4 * 60); // 4 whole minutes elapsed, still early
+        expect(await uniBank.previewInterest(user1.address, 0)).to.equal(0);
+        console.log("    ✅ previewInterest = 0 at 1 min and 4 min");
+      });
+
+      it("Should return the real interest from previewInterest once the deposit is mature", async function () {
+        const ts = await depositTimestamp(user1, 0);
+        await time.increaseTo(ts + 7 * 60 + 20);
+
+        const interest = await uniBank.previewInterest(user1.address, 0);
+        expect(interest).to.equal(interestOf(toWei(1), RATE_BP, 7));
+        expect(interest).to.equal(toWei(0.07));
+        console.log(`    ✅ previewInterest at 7m20s: ${fromWei(interest)} ETH`);
+      });
+
+      it("Should make previewInterest match the interest actually paid", async function () {
+        const ts = await depositTimestamp(user1, 0);
+        await time.increaseTo(ts + 6 * 60 + 20);
+        const previewed = await uniBank.previewInterest(user1.address, 0);
+
+        const { tx, timestamp, received } = await withdrawAt(user1, 0, 6 * 60 + 25); // same whole minute
+        await expect(tx)
+          .to.emit(uniBank, "WithdrawalMade")
+          .withArgs(user1.address, 0, toWei(1), previewed, timestamp);
+        expect(received).to.equal(toWei(1) + previewed);
+        console.log(`    ✅ Preview ${fromWei(previewed)} ETH == paid interest`);
+      });
+
+      it("Should keep previewInterest consistent with the stored rate after the rate changes", async function () {
+        await uniBank.setInterestRatePerMinuteBP(500); // must not affect the existing deposit
+        const ts = await depositTimestamp(user1, 0);
+        await time.increaseTo(ts + 7 * 60 + 20);
+
+        expect(await uniBank.previewInterest(user1.address, 0)).to.equal(toWei(0.07)); // not 0.35
+        console.log("    ✅ previewInterest uses the deposit's own rate");
+      });
+
+      it("Should preview an early withdrawal with previewWithdrawal", async function () {
+        const ts = await depositTimestamp(user1, 0);
+        await time.increaseTo(ts + 120);
+
+        const r = await uniBank.previewWithdrawal(user1.address, 0);
+        expect(r.isEarly).to.equal(true);
+        expect(r.interest).to.equal(0);
+        expect(r.fee).to.equal(toWei(0.05));
+        expect(r.netPayout).to.equal(toWei(0.95));
+        console.log("    ✅ previewWithdrawal (early): fee 0.05, net 0.95 ETH");
+      });
+
+      it("Should preview a mature withdrawal with previewWithdrawal", async function () {
+        const ts = await depositTimestamp(user1, 0);
+        await time.increaseTo(ts + 7 * 60 + 20);
+
+        const r = await uniBank.previewWithdrawal(user1.address, 0);
+        expect(r.isEarly).to.equal(false);
+        expect(r.interest).to.equal(toWei(0.07));
+        expect(r.fee).to.equal(0);
+        expect(r.netPayout).to.equal(toWei(1.07));
+        console.log("    ✅ previewWithdrawal (mature): interest 0.07, net 1.07 ETH");
+      });
+
+      it("Should make previewWithdrawal match what the user actually receives (early)", async function () {
+        const ts = await depositTimestamp(user1, 0);
+        await time.increaseTo(ts + 100);
+        const r = await uniBank.previewWithdrawal(user1.address, 0);
+
+        const { received } = await withdrawAt(user1, 0, 105);
+        expect(received).to.equal(r.netPayout);
+        console.log(`    ✅ Previewed net ${fromWei(r.netPayout)} ETH == received`);
+      });
+
+      it("Should revert the previews for a missing or already withdrawn deposit", async function () {
+        await expect(uniBank.previewInterest(user1.address, 5))
+          .to.be.revertedWith("Deposit does not exist.");
+        await expect(uniBank.previewWithdrawal(user1.address, 5))
+          .to.be.revertedWith("Deposit does not exist.");
+
+        await withdrawAt(user1, 0, 60);
+        await expect(uniBank.previewInterest(user1.address, 0))
+          .to.be.revertedWith("Deposit already withdrawn.");
+        await expect(uniBank.previewWithdrawal(user1.address, 0))
+          .to.be.revertedWith("Deposit already withdrawn.");
+        console.log("    ✅ Previews revert for missing / withdrawn deposits");
+      });
+    });
+
+    // ------------------------------------------------------------------------
+    describe("🎯 Team 3 integration scenario", function () {
+      it("Should keep the books balanced through early and mature withdrawals with changing fee and rate", async function () {
+        console.log("\n    🎬 Starting Team 3 lifecycle test...\n");
+
+        // Setup: reserves, user1 = 2 ETH, user2 = 4 ETH (rate 100 BP, fee 500 BP)
+        await uniBank.addReserves({ value: toWei(5) });
+        await uniBank.connect(user1).deposit({ value: toWei(2) });
+        await uniBank.connect(user2).deposit({ value: toWei(4) });
+        await expectSolvency(toWei(6));
+        console.log("    ✅ Step 1: deposits 2 ETH + 4 ETH @ (100 BP, fee 500 BP)");
+
+        // Admin changes conditions - only NEW deposits are affected
+        await uniBank.connect(admin).setInterestRatePerMinuteBP(200);
+        await uniBank.connect(admin).setEarlyWithdrawalFeeBP(2000);
+        await uniBank.connect(user2).deposit({ value: toWei(1) });
+        await expectSolvency(toWei(7));
+        console.log("    ✅ Step 2: admin sets 200 BP / fee 2000 BP, user2 deposits 1 ETH");
+
+        // user1 leaves early (fee 5% of 2 ETH = 0.1 ETH)
+        const e1 = await withdrawAt(user1, 0, 100);
+        expect(e1.received).to.equal(toWei(1.9));
+        expect(await uniBank.totalReserves()).to.equal(toWei(5.1));
+        await expectSolvency(toWei(5));
+        console.log("    ✅ Step 3: user1 early exit -> 1.9 ETH, fee 0.1 ETH");
+
+        // user2's newest deposit leaves early (fee 20% of 1 ETH = 0.2 ETH)
+        const e2 = await withdrawAt(user2, 1, 120);
+        expect(e2.received).to.equal(toWei(0.8));
+        expect(await uniBank.totalReserves()).to.equal(toWei(5.3));
+        await expectSolvency(toWei(4));
+        console.log("    ✅ Step 4: user2 early exit (deposit 1) -> 0.8 ETH, fee 0.2 ETH");
+
+        // user2's first deposit matures at exactly 300 s with the OLD rate (100 BP)
+        const m = await withdrawAt(user2, 0, 300);
+        expect(m.received).to.equal(toWei(4) + interestOf(toWei(4), 100, 5)); // 4.2 ETH
+        expect(m.received).to.equal(toWei(4.2));
+        expect(await uniBank.totalReserves()).to.equal(toWei(5.1));
+        await expectSolvency(0n);
+        console.log("    ✅ Step 5: user2 mature exit (deposit 0) -> 4.2 ETH, interest 0.2 ETH");
+
+        // Final books: everything is paid out, the remaining balance equals the reserves
+        expect(await uniBank.getEthBalance()).to.equal(await uniBank.getReserves());
+        console.log(`    ✅ Step 6: final reserves = balance = ${fromWei(await uniBank.getReserves())} ETH`);
+
+        // A revoked admin can no longer change the fee
+        await uniBank.revokeAdmin(admin.address);
+        await expect(
+          uniBank.connect(admin).setEarlyWithdrawalFeeBP(0)
+        ).to.be.revertedWith("Only owner or admin can execute this.");
+        console.log("\n    🎉 Team 3 lifecycle test passed!\n");
+      });
     });
   });
 });
