@@ -1,13 +1,122 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { ethers } from 'ethers';
 import { Toaster, toast } from 'react-hot-toast';
-import { formatAddress, formatEther, formatTimestamp, bpToPercent, parseEtherSafe } from './utils/format';
+import {
+  formatAddress,
+  formatEther,
+  formatTimestamp,
+  bpToPercent,
+  parseEtherSafe,
+  calculateTimeRemaining,
+} from './utils/format';
 import { parseEthersError } from './utils/errors';
 import UniBankABI from './abi/UniBank.json';
 
-declare global {
-  interface Window {
-    ethereum?: any;
+interface WithdrawalPreview {
+  isEarly: boolean;
+  interest: bigint;
+  fee: bigint;
+  netPayout: bigint;
+}
+
+interface Deposit {
+  index: number;
+  amount: bigint;
+  timestamp: bigint;
+  rateBP: bigint;
+  maturityMinutes: bigint;
+  withdrawn: boolean;
+  earlyFeeBP: bigint;
+  preview?: WithdrawalPreview;
+}
+
+interface UniBankContract {
+  active(): Promise<boolean>;
+  interestRatePerMinuteBP(): Promise<bigint>;
+  earlyWithdrawalFeeBP(): Promise<bigint>;
+  MAX_EARLY_WITHDRAWAL_FEE_BP(): Promise<bigint>;
+  DEPOSIT_LOCK_MINUTES(): Promise<bigint>;
+  totalReserves(): Promise<bigint>;
+  owner(): Promise<string>;
+  admins(address: string): Promise<boolean>;
+  authorizedUsers(address: string): Promise<boolean>;
+  getUserDepositsCount(address: string): Promise<bigint>;
+  getDeposit(
+    user: string,
+    depositIndex: number
+  ): Promise<[bigint, bigint, bigint, bigint, boolean, bigint]>;
+  previewWithdrawal(
+    user: string,
+    depositIndex: number,
+    overrides?: { blockTag?: ethers.BlockTag }
+  ): Promise<{
+    isEarly: boolean;
+    interest: bigint;
+    fee: bigint;
+    netPayout: bigint;
+    [index: number]: unknown;
+  }>;
+  previewInterest(user: string, depositIndex: number): Promise<bigint>;
+  deposit(overrides: { value: bigint }): Promise<ethers.ContractTransactionResponse>;
+  withdrawDeposit(depositIndex: number): Promise<ethers.ContractTransactionResponse>;
+  setBankStatus(bankStatus: boolean): Promise<ethers.ContractTransactionResponse>;
+  addReserves(overrides: { value: bigint }): Promise<ethers.ContractTransactionResponse>;
+  setInterestRatePerMinuteBP(
+    newRateBP: string | bigint
+  ): Promise<ethers.ContractTransactionResponse>;
+  setEarlyWithdrawalFeeBP(
+    newFeeBP: bigint
+  ): Promise<ethers.ContractTransactionResponse>;
+  addAuthorizedUser(account: string): Promise<ethers.ContractTransactionResponse>;
+  connect(signer: ethers.Signer): UniBankContract;
+  interface: ethers.Interface;
+}
+
+function parseWithdrawalPreview(result: unknown): WithdrawalPreview {
+  const p = result as {
+    isEarly?: unknown;
+    interest?: unknown;
+    fee?: unknown;
+    netPayout?: unknown;
+    [index: number]: unknown;
+  };
+  return {
+    isEarly: Boolean(p.isEarly ?? p[0]),
+    interest: BigInt((p.interest ?? p[1]) as bigint),
+    fee: BigInt((p.fee ?? p[2]) as bigint),
+    netPayout: BigInt((p.netPayout ?? p[3]) as bigint),
+  };
+}
+
+/**
+ * Fetch a withdrawal preview using the "pending" block tag.
+ *
+ * On Hardhat (and other automine dev nodes) the default "latest" tag keeps the
+ * timestamp of the last mined block, so previews stay stuck on "early" until
+ * another transaction is mined. "pending" uses the timestamp the next block
+ * (and therefore the next withdrawal transaction) will have. Fall back to
+ * "latest" for providers that reject the pending tag.
+ */
+async function fetchWithdrawalPreview(
+  contract: UniBankContract,
+  user: string,
+  depositIndex: number
+): Promise<WithdrawalPreview> {
+  try {
+    const p = await contract.previewWithdrawal(user, depositIndex, { blockTag: 'pending' });
+    return parseWithdrawalPreview(p);
+  } catch {
+    const p = await contract.previewWithdrawal(user, depositIndex);
+    return parseWithdrawalPreview(p);
+  }
+}
+
+function showTxError(error: unknown, toastId?: string) {
+  const message = parseEthersError(error);
+  if (toastId) {
+    toast.error(message, { id: toastId });
+  } else {
+    toast.error(message);
   }
 }
 
@@ -17,19 +126,101 @@ function App() {
   const [address, setAddress] = useState<string>();
   const [balance, setBalance] = useState<bigint>();
   const [contractAddr, setContractAddr] = useState<string>(() => localStorage.getItem('unibank:contractAddress') || '');
-  const [contract, setContract] = useState<any>();
+  const [contract, setContract] = useState<UniBankContract>();
   const [bankActive, setBankActive] = useState(false);
   const [interestRate, setInterestRate] = useState<bigint>(0n);
+  const [earlyFeeBP, setEarlyFeeBP] = useState<bigint>(0n);
+  const [lockMinutes, setLockMinutes] = useState<bigint>(5n);
+  const [maxEarlyFeeBP, setMaxEarlyFeeBP] = useState<bigint>(10000n);
   const [reserves, setReserves] = useState<bigint>(0n);
   const [role, setRole] = useState<'OWNER' | 'ADMIN' | 'USER' | 'NONE'>('NONE');
   const [tab, setTab] = useState<'overview' | 'deposit' | 'admin'>('overview');
   const [depositAmount, setDepositAmount] = useState('');
-  const [deposits, setDeposits] = useState<any[]>([]);
+  const [feeInput, setFeeInput] = useState('');
+  const [deposits, setDeposits] = useState<Deposit[]>([]);
   const [loading, setLoading] = useState(false);
+  const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
   const isMetaMask = typeof window !== 'undefined' && !!window.ethereum;
 
+  const loadDeposits = useCallback(async (ct?: UniBankContract) => {
+    const target = ct || contract;
+    if (!target || !address) return;
+
+    try {
+      const count = await target.getUserDepositsCount(address);
+      const deps: Deposit[] = [];
+      for (let i = 0; i < Number(count); i++) {
+        const [amount, timestamp, rateBP, maturityMinutes, withdrawn, earlyFeeBPAtDeposit] =
+          await target.getDeposit(address, i);
+
+        let preview: WithdrawalPreview | undefined;
+        if (!withdrawn) {
+          try {
+            preview = await fetchWithdrawalPreview(target, address, i);
+          } catch (previewError) {
+            console.error(`Preview withdrawal error for deposit ${i}:`, previewError);
+          }
+        }
+
+        deps.push({
+          index: i,
+          amount: BigInt(amount),
+          timestamp: BigInt(timestamp),
+          rateBP: BigInt(rateBP),
+          maturityMinutes: BigInt(maturityMinutes),
+          withdrawn: Boolean(withdrawn),
+          earlyFeeBP: BigInt(earlyFeeBPAtDeposit),
+          preview,
+        });
+      }
+      setDeposits(deps);
+    } catch (error) {
+      console.error('Load deposits error:', error);
+    }
+  }, [contract, address]);
+
+  const loadBankData = useCallback(async (ct?: UniBankContract) => {
+    const target = ct || contract;
+    if (!target || !address) return;
+
+    try {
+      const [active, rate, fee, maxFee, lock, res, own] = await Promise.all([
+        target.active().catch(() => false),
+        target.interestRatePerMinuteBP().catch(() => 0n),
+        target.earlyWithdrawalFeeBP().catch(() => 0n),
+        target.MAX_EARLY_WITHDRAWAL_FEE_BP().catch(() => 10000n),
+        target.DEPOSIT_LOCK_MINUTES().catch(() => 5n),
+        target.totalReserves().catch(() => 0n),
+        target.owner().catch(() => ''),
+      ]);
+
+      setBankActive(Boolean(active));
+      setInterestRate(BigInt(rate));
+      setEarlyFeeBP(BigInt(fee));
+      setMaxEarlyFeeBP(BigInt(maxFee));
+      setLockMinutes(BigInt(lock));
+      setReserves(BigInt(res));
+
+      if (own && address.toLowerCase() === String(own).toLowerCase()) {
+        setRole('OWNER');
+      } else {
+        const isAdmin = await target.admins(address).catch(() => false);
+        if (isAdmin) {
+          setRole('ADMIN');
+        } else {
+          const isAuth = await target.authorizedUsers(address).catch(() => false);
+          setRole(isAuth ? 'USER' : 'NONE');
+        }
+      }
+
+      await loadDeposits(target);
+    } catch (error) {
+      console.error('Load bank data error:', error);
+    }
+  }, [contract, address, loadDeposits]);
+
   const connectWallet = async () => {
-    if (!isMetaMask) {
+    if (!window.ethereum) {
       toast.error('MetaMask not detected');
       return;
     }
@@ -40,7 +231,7 @@ function App() {
       const addr = ethers.getAddress(accounts[0]);
       const sig = await prov.getSigner();
       const bal = await prov.getBalance(addr);
-      
+
       setProvider(prov);
       setSigner(sig);
       setAddress(addr);
@@ -60,107 +251,125 @@ function App() {
     }
     localStorage.setItem('unibank:contractAddress', contractAddr);
     if (provider) {
-      const c = new ethers.Contract(contractAddr, (UniBankABI as any).abi, provider);
+      const c = new ethers.Contract(
+        contractAddr,
+        UniBankABI.abi as unknown as ethers.InterfaceAbi,
+        provider
+      ) as unknown as UniBankContract;
       setContract(c);
       toast.success('Contract address set');
       loadBankData(c);
     }
   };
 
-  const loadBankData = async (c?: ethers.Contract) => {
-    const ct = c || contract;
-    if (!ct || !address) return;
-    
-    try {
-      const [active, rate, res, own] = await Promise.all([
-        ct.active().catch(() => false),
-        ct.interestRatePerMinuteBP().catch(() => 0n),
-        ct.totalReserves().catch(() => 0n),
-        ct.owner().catch(() => ''),
-      ]);
-      
-      setBankActive(active);
-      setInterestRate(rate);
-      setReserves(res);
-
-      if (address.toLowerCase() === own.toLowerCase()) {
-        setRole('OWNER');
-      } else {
-        const isAdmin = await ct.admins(address).catch(() => false);
-        if (isAdmin) {
-          setRole('ADMIN');
-        } else {
-          const isAuth = await ct.authorizedUsers(address).catch(() => false);
-          setRole(isAuth ? 'USER' : 'NONE');
-        }
-      }
-
-      loadDeposits(ct);
-    } catch (error) {
-      console.error('Load bank data error:', error);
-    }
-  };
-
-  const loadDeposits = async (c?: ethers.Contract) => {
-    const ct = c || contract;
-    if (!ct || !address) return;
-    
-    try {
-      const count = await ct.getUserDepositsCount(address);
-      const deps = [];
-      for (let i = 0; i < Number(count); i++) {
-        const [amount, timestamp, rateBP, , withdrawn] = await ct.getDeposit(address, i);
-        deps.push({ index: i, amount, timestamp, rateBP, withdrawn });
-      }
-      setDeposits(deps);
-    } catch (error) {
-      console.error('Load deposits error:', error);
-    }
-  };
-
   const handleDeposit = async () => {
     if (!contract || !signer || !depositAmount) return;
-    
+
+    const value = parseEtherSafe(depositAmount);
+    if (value <= 0n) {
+      toast.error('Enter an amount greater than 0 ETH');
+      return;
+    }
+
     setLoading(true);
+    let toastId: string | undefined;
     try {
       const contractWithSigner = contract.connect(signer);
-      const value = parseEtherSafe(depositAmount);
       const tx = await contractWithSigner.deposit({ value });
-      toast.loading('Transaction submitted');
+      toastId = toast.loading('Transaction submitted');
       await tx.wait();
-      toast.success('Deposit successful!');
+      toast.success('Deposit successful!', { id: toastId });
       setDepositAmount('');
-      loadBankData();
-      loadDeposits();
+      await loadBankData();
       if (provider && address) {
         const bal = await provider.getBalance(address);
         setBalance(bal);
       }
     } catch (error) {
-      toast.error(parseEthersError(error));
+      showTxError(error, toastId);
     } finally {
       setLoading(false);
     }
   };
 
   const handleWithdraw = async (depositIndex: number) => {
-    if (!contract || !signer) return;
-    
+    if (!contract || !signer || !address) return;
+
     setLoading(true);
+    let toastId: string | undefined;
     try {
+      // Fetch a fresh preview right before sending: the contract decides early vs.
+      // mature from the withdrawal block's timestamp.
+      let freshPreview: WithdrawalPreview | undefined;
+      try {
+        freshPreview = await fetchWithdrawalPreview(contract, address, depositIndex);
+      } catch (previewError) {
+        console.error('Preview withdrawal error:', previewError);
+      }
+
+      const storedPreview = deposits.find((dep) => dep.index === depositIndex)?.preview;
+      const effectivePreview = freshPreview || storedPreview;
+
+      if (effectivePreview?.isEarly) {
+        const deposit = deposits.find((dep) => dep.index === depositIndex);
+        const feeBP = deposit?.earlyFeeBP ?? earlyFeeBP;
+        const confirmed = window.confirm(
+          `This deposit has not reached maturity yet.\n\n` +
+          `Early withdrawal pays no interest and charges a fee of ${bpToPercent(feeBP)} (${formatEther(effectivePreview.fee, 6)} ETH).\n` +
+          `Net payout: ${formatEther(effectivePreview.netPayout, 6)} ETH\n\n` +
+          `Continue with the early withdrawal?`
+        );
+        if (!confirmed) {
+          return;
+        }
+      }
+
       const contractWithSigner = contract.connect(signer);
       const tx = await contractWithSigner.withdrawDeposit(depositIndex);
-      toast.loading('Transaction submitted');
-      await tx.wait();
-      toast.success('Withdrawal successful!');
-      loadBankData();
-      loadDeposits();
+      toastId = toast.loading('Transaction submitted');
+      const receipt = await tx.wait();
+
+      let earlyFee: bigint | undefined;
+      let netPayout: bigint | undefined;
+      let interest: bigint | undefined;
+
+      for (const log of receipt?.logs ?? []) {
+        try {
+          const parsed = contract.interface.parseLog(log);
+          if (!parsed) continue;
+          if (parsed.name === 'EarlyWithdrawalFeeCharged') {
+            earlyFee = BigInt(parsed.args[3]);
+            netPayout = BigInt(parsed.args[4]);
+          } else if (parsed.name === 'WithdrawalMade') {
+            interest = BigInt(parsed.args[3]);
+          }
+        } catch {
+          // Ignore logs that are not emitted by the UniBank contract.
+        }
+      }
+
+      if (earlyFee !== undefined) {
+        toast.success(
+          `Early withdrawal complete: ${formatEther(netPayout ?? 0n, 6)} ETH ` +
+          `(fee ${formatEther(earlyFee, 6)} ETH)`,
+          { id: toastId }
+        );
+      } else if (interest !== undefined) {
+        toast.success(
+          `Withdrawal complete: principal + ${formatEther(interest, 6)} ETH interest`,
+          { id: toastId }
+        );
+      } else {
+        toast.success('Withdrawal successful!', { id: toastId });
+      }
+
+      await loadBankData();
       if (provider && address) {
         const bal = await provider.getBalance(address);
         setBalance(bal);
       }
     } catch (error) {
-      toast.error(parseEthersError(error));
+      showTxError(error, toastId);
     } finally {
       setLoading(false);
     }
@@ -168,17 +377,18 @@ function App() {
 
   const toggleBank = async () => {
     if (!contract || !signer) return;
-    
+
     setLoading(true);
+    let toastId: string | undefined;
     try {
       const contractWithSigner = contract.connect(signer);
       const tx = await contractWithSigner.setBankStatus(!bankActive);
-      toast.loading('Transaction submitted');
+      toastId = toast.loading('Transaction submitted');
       await tx.wait();
-      toast.success('Bank status updated!');
-      loadBankData();
+      toast.success('Bank status updated!', { id: toastId });
+      await loadBankData();
     } catch (error) {
-      toast.error(parseEthersError(error));
+      showTxError(error, toastId);
     } finally {
       setLoading(false);
     }
@@ -186,22 +396,28 @@ function App() {
 
   const addReserves = async (amount: string) => {
     if (!contract || !signer || !amount) return;
-    
+
+    const value = parseEtherSafe(amount);
+    if (value <= 0n) {
+      toast.error('Enter an amount greater than 0 ETH');
+      return;
+    }
+
     setLoading(true);
+    let toastId: string | undefined;
     try {
       const contractWithSigner = contract.connect(signer);
-      const value = parseEtherSafe(amount);
       const tx = await contractWithSigner.addReserves({ value });
-      toast.loading('Transaction submitted');
+      toastId = toast.loading('Transaction submitted');
       await tx.wait();
-      toast.success('Reserves added!');
-      loadBankData();
+      toast.success('Reserves added!', { id: toastId });
+      await loadBankData();
       if (provider && address) {
         const bal = await provider.getBalance(address);
         setBalance(bal);
       }
     } catch (error) {
-      toast.error(parseEthersError(error));
+      showTxError(error, toastId);
     } finally {
       setLoading(false);
     }
@@ -209,17 +425,50 @@ function App() {
 
   const setRate = async (bp: string) => {
     if (!contract || !signer || !bp) return;
-    
+
     setLoading(true);
+    let toastId: string | undefined;
     try {
       const contractWithSigner = contract.connect(signer);
       const tx = await contractWithSigner.setInterestRatePerMinuteBP(bp);
-      toast.loading('Transaction submitted');
+      toastId = toast.loading('Transaction submitted');
       await tx.wait();
-      toast.success('Interest rate updated!');
-      loadBankData();
+      toast.success('Interest rate updated!', { id: toastId });
+      await loadBankData();
     } catch (error) {
-      toast.error(parseEthersError(error));
+      showTxError(error, toastId);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const setEarlyFee = async (bp: string) => {
+    if (!contract || !signer) return;
+
+    const trimmed = bp.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      toast.error('Enter a whole number of basis points (0–10000)');
+      return;
+    }
+
+    const newFeeBP = BigInt(trimmed);
+    if (newFeeBP < 0n || newFeeBP > maxEarlyFeeBP) {
+      toast.error(`Fee must be between 0 and ${maxEarlyFeeBP.toString()} BP.`);
+      return;
+    }
+
+    setLoading(true);
+    let toastId: string | undefined;
+    try {
+      const contractWithSigner = contract.connect(signer);
+      const tx = await contractWithSigner.setEarlyWithdrawalFeeBP(newFeeBP);
+      toastId = toast.loading('Transaction submitted');
+      await tx.wait();
+      toast.success('Early withdrawal fee updated!', { id: toastId });
+      setFeeInput('');
+      await loadBankData();
+    } catch (error) {
+      showTxError(error, toastId);
     } finally {
       setLoading(false);
     }
@@ -227,16 +476,17 @@ function App() {
 
   const addUser = async (userAddr: string) => {
     if (!contract || !signer || !userAddr || !ethers.isAddress(userAddr)) return;
-    
+
     setLoading(true);
+    let toastId: string | undefined;
     try {
       const contractWithSigner = contract.connect(signer);
       const tx = await contractWithSigner.addAuthorizedUser(userAddr);
-      toast.loading('Transaction submitted');
+      toastId = toast.loading('Transaction submitted');
       await tx.wait();
-      toast.success('User authorized!');
+      toast.success('User authorized!', { id: toastId });
     } catch (error) {
-      toast.error(parseEthersError(error));
+      showTxError(error, toastId);
     } finally {
       setLoading(false);
     }
@@ -246,20 +496,59 @@ function App() {
     if (isMetaMask && provider && contract) {
       loadBankData();
     }
-  }, [provider, contract, address]);
+  }, [isMetaMask, provider, contract, address, loadBankData]);
+
+  // Keep countdowns and maturity indicators ticking without a page reload.
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setNow(Math.floor(Date.now() / 1000));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Periodically refresh on-chain previews (interest accrues per whole minute
+  // and deposits become mature according to the chain's block timestamp).
+  useEffect(() => {
+    if (!provider || !contract || !address) return;
+    const id = window.setInterval(() => {
+      loadBankData();
+    }, 5000);
+    return () => window.clearInterval(id);
+  }, [provider, contract, address, loadBankData]);
+
+  // Refresh right when the next open deposit reaches maturity so the card flips
+  // from early to matured without waiting for the next polling tick.
+  useEffect(() => {
+    if (!provider || !contract || !address) return;
+    const nextMaturity = deposits
+      .filter((dep) => !dep.withdrawn)
+      .map((dep) => Number(dep.timestamp) + Number(dep.maturityMinutes) * 60)
+      .filter((maturity) => maturity * 1000 > Date.now())
+      .sort((a, b) => a - b)[0];
+    if (nextMaturity === undefined) return;
+
+    const delay = nextMaturity * 1000 - Date.now() + 500;
+    if (delay > 2147483647) return;
+
+    const id = window.setTimeout(() => {
+      loadBankData();
+    }, delay);
+    return () => window.clearTimeout(id);
+  }, [provider, contract, address, deposits, loadBankData]);
 
   useEffect(() => {
-    if (!isMetaMask) return;
-    
+    const eth = window.ethereum;
+    if (!isMetaMask || !eth) return;
+
     const handleAccountsChanged = () => window.location.reload();
     const handleChainChanged = () => window.location.reload();
-    
-    window.ethereum.on('accountsChanged', handleAccountsChanged);
-    window.ethereum.on('chainChanged', handleChainChanged);
-    
+
+    eth.on('accountsChanged', handleAccountsChanged);
+    eth.on('chainChanged', handleChainChanged);
+
     return () => {
-      window.ethereum.removeListener('accountsChanged', handleAccountsChanged);
-      window.ethereum.removeListener('chainChanged', handleChainChanged);
+      eth.removeListener('accountsChanged', handleAccountsChanged);
+      eth.removeListener('chainChanged', handleChainChanged);
     };
   }, [isMetaMask]);
 
@@ -361,7 +650,7 @@ function App() {
 
           <div className="bg-white/10 backdrop-blur-md rounded-2xl p-6">
             {tab === 'overview' && (
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-6">
                 <div className="bg-white/5 rounded-xl p-6">
                   <div className="text-sm text-gray-300 mb-2">Bank Status</div>
                   <div className={`text-2xl font-bold ${bankActive ? 'text-green-400' : 'text-red-400'}`}>
@@ -372,6 +661,16 @@ function App() {
                   <div className="text-sm text-gray-300 mb-2">Interest Rate</div>
                   <div className="text-2xl font-bold">{bpToPercent(interestRate)}</div>
                   <div className="text-xs text-gray-400">per minute</div>
+                </div>
+                <div className="bg-white/5 rounded-xl p-6">
+                  <div className="text-sm text-gray-300 mb-2">Early Withdrawal Fee</div>
+                  <div className="text-2xl font-bold">{bpToPercent(earlyFeeBP)}</div>
+                  <div className="text-xs text-gray-400">for new deposits</div>
+                </div>
+                <div className="bg-white/5 rounded-xl p-6">
+                  <div className="text-sm text-gray-300 mb-2">Lock Period</div>
+                  <div className="text-2xl font-bold">{lockMinutes.toString()} min</div>
+                  <div className="text-xs text-gray-400">until maturity</div>
                 </div>
                 <div className="bg-white/5 rounded-xl p-6">
                   <div className="text-sm text-gray-300 mb-2">Reserves</div>
@@ -400,7 +699,10 @@ function App() {
                       </button>
                     </div>
                     <p className="text-xs text-gray-400 mt-2">
-                      Current rate: {bpToPercent(interestRate)} per minute • 2-minute lock period
+                      Current rate: {bpToPercent(interestRate)} per minute • Lock period: {lockMinutes.toString()} minutes • Early withdrawal fee: {bpToPercent(earlyFeeBP)}
+                    </p>
+                    <p className="text-xs text-gray-500 mt-1">
+                      Before maturity: no interest, fee deducted from principal. At/after maturity: principal + interest, no fee. The fee is fixed when you deposit.
                     </p>
                   </div>
                 )}
@@ -414,23 +716,46 @@ function App() {
                   ) : (
                     <div className="space-y-3">
                       {deposits.map((dep) => {
-                        const now = Math.floor(Date.now() / 1000);
-                        const matured = now >= Number(dep.timestamp) + 120;
+                        const maturityTime = Number(dep.timestamp) + Number(dep.maturityMinutes) * 60;
+                        const maturedLocal = now >= maturityTime;
+                        // The contract's preview is authoritative (it uses block.timestamp),
+                        // which also keeps time-travel tests accurate. Fall back to the
+                        // browser clock while the preview is loading.
+                        const isEarly = dep.preview ? dep.preview.isEarly : !maturedLocal;
+                        const timeRemaining = calculateTimeRemaining(dep.timestamp, dep.maturityMinutes);
+                        const preview = dep.preview;
                         return (
                           <div key={dep.index} className="bg-white/5 rounded-lg p-4 flex flex-wrap justify-between items-center gap-4">
                             <div className="flex-1">
                               <div className="font-mono text-lg">{formatEther(dep.amount)} ETH</div>
                               <div className="text-sm text-gray-400">
-                                Rate: {bpToPercent(dep.rateBP)} • {formatTimestamp(dep.timestamp)}
+                                Rate: {bpToPercent(dep.rateBP)} per minute • Fee at deposit: {bpToPercent(dep.earlyFeeBP)} • {formatTimestamp(dep.timestamp)}
                               </div>
-                              <div className={`text-xs ${dep.withdrawn ? 'text-gray-500' : matured ? 'text-green-400' : 'text-yellow-400'}`}>
-                                {dep.withdrawn ? 'Withdrawn' : matured ? 'Matured - Ready to withdraw' : 'Locked'}
+                              {!dep.withdrawn && (
+                                <div className="text-sm text-gray-300 mt-1">
+                                  {isEarly ? (
+                                    <>
+                                      Interest: 0.0000 ETH • Early fee: {preview ? `${formatEther(preview.fee, 6)} ETH` : 'updating…'} • Net payout: {preview ? `${formatEther(preview.netPayout, 6)} ETH` : 'updating…'}
+                                    </>
+                                  ) : (
+                                    <>
+                                      Interest now: {preview ? `${formatEther(preview.interest, 6)} ETH` : 'updating…'} • No early fee • Payout: {preview ? `${formatEther(preview.netPayout, 6)} ETH` : 'updating…'}
+                                    </>
+                                  )}
+                                </div>
+                              )}
+                              <div className={`text-xs mt-1 ${dep.withdrawn ? 'text-gray-500' : isEarly ? 'text-yellow-400' : 'text-green-400'}`}>
+                                {dep.withdrawn
+                                  ? 'Withdrawn'
+                                  : isEarly
+                                    ? `Early withdrawal available — ${bpToPercent(dep.earlyFeeBP)} fee, no interest${timeRemaining.isMatured ? ' • Matures shortly' : ` • Matures in ${timeRemaining.humanReadable}`}`
+                                    : 'Matured — principal + interest, no fee'}
                               </div>
                             </div>
-                            {!dep.withdrawn && matured && (
+                            {!dep.withdrawn && (
                               <button onClick={() => handleWithdraw(dep.index)} disabled={loading}
-                                      className="bg-blue-600 hover:bg-blue-700 px-6 py-2 rounded-lg font-semibold disabled:opacity-50 transition-colors">
-                                Withdraw
+                                      className={`${isEarly ? 'bg-amber-600 hover:bg-amber-700' : 'bg-blue-600 hover:bg-blue-700'} px-6 py-2 rounded-lg font-semibold disabled:opacity-50 transition-colors`}>
+                                {isEarly ? 'Withdraw early' : 'Withdraw'}
                               </button>
                             )}
                           </div>
@@ -492,6 +817,33 @@ function App() {
                     </button>
                   </div>
                   <p className="text-xs text-gray-400 mt-2">Enter basis points (100 BP = 1%, 200 BP = 2%)</p>
+                </div>
+
+                <div className="bg-white/5 rounded-xl p-6">
+                  <h3 className="font-semibold mb-4">Set Early Withdrawal Fee</h3>
+                  <div className="flex gap-3 flex-wrap">
+                    <input
+                      type="number"
+                      id="earlyFee"
+                      min={0}
+                      max={Number(maxEarlyFeeBP)}
+                      step={1}
+                      value={feeInput}
+                      onChange={(e) => setFeeInput(e.target.value)}
+                      placeholder="Basis points (500 = 5%)"
+                      className="flex-1 min-w-[200px] bg-white/5 border border-white/10 rounded-lg px-4 py-2 focus:outline-none focus:border-blue-500 transition-colors"
+                    />
+                    <button onClick={() => setEarlyFee(feeInput)} disabled={loading || !feeInput}
+                            className="bg-blue-600 hover:bg-blue-700 px-6 py-2 rounded-lg font-semibold disabled:opacity-50 transition-colors">
+                      Set Fee
+                    </button>
+                  </div>
+                  <p className="text-xs text-gray-400 mt-2">
+                    Current fee: {bpToPercent(earlyFeeBP)} ({earlyFeeBP.toString()} BP) • Range 0–{maxEarlyFeeBP.toString()} BP (max 100%). Applies only to new deposits; existing deposits keep their snapshotted fee.
+                  </p>
+                  <p className="text-xs text-gray-500 mt-1">
+                    A fee of 10,000 BP (100%) means an early withdrawal returns 0 ETH and moves the entire principal to the reserves.
+                  </p>
                 </div>
 
                 <div className="bg-white/5 rounded-xl p-6">

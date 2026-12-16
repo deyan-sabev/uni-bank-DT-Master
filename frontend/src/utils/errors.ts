@@ -1,38 +1,52 @@
-export function parseEthersError(error: any): string {
+interface EthersErrorLike {
+  code?: string | number;
+  reason?: string;
+  info?: { error?: { message?: string } };
+  shortMessage?: string;
+  message?: string;
+}
+
+export function parseEthersError(error: unknown): string {
+  if (typeof error === 'string') {
+    return error;
+  }
+
+  const err = (error ?? {}) as EthersErrorLike;
+
   // User rejected
-  if (error?.code === 'ACTION_REJECTED' || error?.code === 4001) {
+  if (err.code === 'ACTION_REJECTED' || err.code === 4001) {
     return 'Transaction rejected by user';
   }
 
   // Insufficient funds
-  if (error?.code === 'INSUFFICIENT_FUNDS' || error?.message?.includes('insufficient funds')) {
+  if (err.code === 'INSUFFICIENT_FUNDS' || err.message?.includes('insufficient funds')) {
     return 'Insufficient funds for transaction';
   }
 
   // Network/connection errors
-  if (error?.code === 'NETWORK_ERROR' || error?.message?.includes('network')) {
+  if (err.code === 'NETWORK_ERROR' || err.message?.includes('network')) {
     return 'Network error. Please check your connection';
   }
 
   // Contract revert with reason
-  if (error?.reason) {
-    return error.reason;
+  if (err.reason) {
+    return err.reason;
   }
 
   // Try to extract error from nested structure
-  if (error?.info?.error?.message) {
-    return error.info.error.message;
+  if (err.info?.error?.message) {
+    return err.info.error.message;
   }
 
   // Short message from ethers v6
-  if (error?.shortMessage) {
-    return error.shortMessage;
+  if (err.shortMessage) {
+    return err.shortMessage;
   }
 
   // Generic message
-  if (error?.message) {
+  if (err.message) {
     // Clean up technical details
-    const msg = error.message;
+    const msg = err.message;
     if (msg.includes('execution reverted')) {
       const match = msg.match(/execution reverted:?\s*(.+?)(?:\s*\(|$)/i);
       if (match && match[1]) {

@@ -10,7 +10,7 @@ export function getItem<T>(key: string, defaultValue?: T): T | null {
   }
 }
 
-export function setItem(key: string, value: any): void {
+export function setItem(key: string, value: unknown): void {
   try {
     localStorage.setItem(PREFIX + key, JSON.stringify(value));
   } catch (error) {

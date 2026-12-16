@@ -27,7 +27,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
   const [balanceWei, setBalanceWei] = useState<bigint>();
   const [loading, setLoading] = useState(false);
 
-  const isMetaMaskAvailable = typeof window !== 'undefined' && !!(window as any).ethereum;
+  const isMetaMaskAvailable = typeof window !== 'undefined' && !!window.ethereum;
 
   const refreshBalance = useCallback(async () => {
     if (!provider || !address) return;
@@ -64,10 +64,11 @@ export function WalletProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const connect = useCallback(async () => {
-    if (!isMetaMaskAvailable) return;
+    const eth = window.ethereum;
+    if (!isMetaMaskAvailable || !eth) return;
     setLoading(true);
     try {
-      const prov = new ethers.BrowserProvider((window as any).ethereum);
+      const prov = new ethers.BrowserProvider(eth);
       setProvider(prov);
       const accounts = await prov.send('eth_requestAccounts', []);
       const addr = ethers.getAddress(accounts[0]);
@@ -94,13 +95,13 @@ export function WalletProvider({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    if (!isMetaMaskAvailable) return;
-    
-    const prov = new ethers.BrowserProvider((window as any).ethereum);
+    const eth = window.ethereum;
+    if (!isMetaMaskAvailable || !eth) return;
+
+    const prov = new ethers.BrowserProvider(eth);
     setProvider(prov);
     hydrate(prov);
-    
-    const eth = (window as any).ethereum;
+
     const onAccounts = (accs: string[]) => {
       if (accs?.[0]) {
         setAddress(ethers.getAddress(accs[0]));
@@ -130,6 +131,7 @@ export function WalletProvider({ children }: { children: ReactNode }) {
   return <WalletContext.Provider value={value}>{children}</WalletContext.Provider>;
 }
 
+// eslint-disable-next-line react-refresh/only-export-components
 export function useWallet() {
   const ctx = useContext(WalletContext);
   if (!ctx) throw new Error('useWallet must be used within WalletProvider');

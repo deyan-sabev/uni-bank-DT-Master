@@ -26,16 +26,18 @@ npm run build
 - **Network Agnostic**: Works with any EVM-compatible network
 
 ### User Features
-- View bank overview (status, interest rates, reserves)
+- View bank overview (status, interest rates, early withdrawal fee, lock period, reserves)
 - Make deposits with configurable amounts
-- Track all personal deposits with status indicators
-- Withdraw matured deposits (after 2-minute lock period)
-- Real-time interest calculation display
+- Track all personal deposits with snapshotted rate/fee and status indicators
+- Preview current interest, early withdrawal fee, and net payout per deposit
+- Withdraw early before maturity (no interest, fee withheld) or withdraw matured deposits (principal + interest, no fee)
+- Real-time interest and countdown display
 
 ### Admin Features (Owner/Admin)
 - Toggle bank active/inactive status
 - Set interest rates (in basis points)
-- Authorize/remove users
+- Set the early withdrawal fee (0–10,000 BP)
+- Authorize users
 - View system-wide statistics
 
 ### Owner-Only Features
@@ -72,14 +74,15 @@ Click "Connect Wallet" in the top right corner to connect MetaMask.
 
 #### **Authorized User (USER)**
 - Make deposits (if bank is active)
-- View deposit history
-- Withdraw matured deposits
-- Track interest accrual
+- View deposit history with snapshotted rate and early fee
+- Withdraw early before maturity (fee withheld, no interest) or withdraw matured deposits (principal + interest, no fee)
+- Track interest accrual and net payout preview
 
 #### **Administrator (ADMIN)**
 - All user capabilities
 - Toggle bank active/inactive
 - Set interest rates
+- Set the early withdrawal fee (0–10,000 BP)
 - Authorize new users
 
 #### **Owner (OWNER)**
@@ -123,15 +126,24 @@ Block explorer links auto-generate when available.
 - Changing the rate only affects NEW deposits
 - Example: 100 BP = 1% per minute
 
+### Early Withdrawal Fee
+- Owner or admin sets the fee in basis points (0–10,000 BP; 100 BP = 1%, 10,000 BP = 100%)
+- Each deposit captures a snapshot of the current fee, just like the interest rate
+- Changing the fee only affects NEW deposits
+- Before maturity: no interest, fee = principal × feeBP / 10,000 is withheld and added to reserves
+- From maturity onward: principal + interest, no fee
+
 ### Deposit Lock Period
-- All deposits have a **2-minute maturity period**
-- Withdrawals are blocked until maturity
-- Lock period set by contract constant (`DEPOSIT_LOCK_MINUTES`)
+- All deposits have a **5-minute (300-second) maturity period**
+- Early withdrawals are allowed before maturity, with no interest and the early withdrawal fee deducted
+- From the 300th second inclusive the deposit is mature and pays principal + interest without a fee
+- Lock period is set by contract constant (`DEPOSIT_LOCK_MINUTES`)
 
 ### Reserve Management
 - Owner must add reserves to cover interest payments
 - Reserves tracked separately from user deposits
-- Withdrawals fail if reserves are insufficient
+- Mature withdrawals fail if reserves are insufficient to cover the interest
+- Early withdrawal fees are added to the reserves
 
 ### Role Hierarchy
 ```
@@ -155,9 +167,11 @@ OWNER (Deployer)
 
 ### Transaction Failures
 - **"User is not authorized"**: Ask admin to whitelist your address
-- **"Bank is not active"**: Owner must activate the bank
-- **"Not reached maturity"**: Wait full 2 minutes after deposit
-- **"Insufficient reserves"**: Owner needs to add more reserves
+- **"Bank is not active"**: Owner must activate the bank; deposits and withdrawals (including early) are blocked
+- **"Fee must be between 0 and 10000 BP."**: Enter an early withdrawal fee from 0 to 10,000 BP
+- **"Deposit already withdrawn."**: Each deposit can be withdrawn only once
+- **"Insufficient reserves to cover interest"**: Owner needs to add more reserves (only mature withdrawals can fail this way)
+- **"I received less than I deposited"**: The deposit was withdrawn early; check the early fee snapshot and the `EarlyWithdrawalFeeCharged` event
 - **"Insufficient funds"**: Not enough ETH in wallet
 
 ### Contract Address Issues
@@ -186,6 +200,15 @@ uni-bank/
 ```
 
 ## 🔄 Development Workflow
+
+### Configure MetaMask
+#### Add a custom network:
+```bash
+Network name: Hardhat Local
+RPC URL: http://127.0.0.1:8545
+Chain ID: 1337
+Currency symbol: ETH
+```
 
 ### After Contract Changes
 ```bash
