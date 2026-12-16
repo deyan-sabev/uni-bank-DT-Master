@@ -2,6 +2,11 @@
 
 A simple educational banking smart contract for learning about deposits, withdrawals, interest rates, role-based access control, and reserve management.
 
+## Team 3 members
+- Mesru Fikret
+- Nerdzhan Imam
+- Deyan Sabev
+
 > **Team 3 extension.** This version of the README contains the original text of the base project, extended with the
 > **early withdrawal fee** variant from the assignment (DT-Zadanie-2026.pdf, *Team 3*). Everything that is new or
 > changed compared to the base contract is marked **(Team 3)**. Contract file: `UniBank.sol` (Solidity 0.8.26).
