@@ -11,5 +11,12 @@
     "noUnusedLocals": true,
     "types": ["vite/client"]
   },
-  "include": ["src", "tests"]
+  "include": ["src", "tests"],
+  "exclude": [
+    "src/App.tsx",
+    "src/contexts",
+    "src/types",
+    "src/utils",
+    "src/assets"
+  ]
 }

@@ -13,29 +13,45 @@ describe("Classroom deposit boundaries", function () {
     await bank.addAdmin(admin.address);
     await bank.addAuthorizedUser(customer.address);
     await bank.setInterestRatePerMinuteBP(100);
+    await bank.setEarlyWithdrawalFeeBP(500);
     await bank.connect(customer).deposit({ value: 10001n });
     const start = Number(
       (await bank.getDeposit(customer.address, 0)).depositTimestamp,
     );
     return { bank, start, owner, admin, customer };
   }
-  it("rejects at 119 seconds and pays the exact floor-rounded amount at 120 seconds", async () => {
+  it("pays the fee-reduced principal before 300 seconds and interest from 300 seconds", async () => {
     const { bank, start, customer } = await loadFixture(opened);
-    await bank.addReserves({ value: 200n });
-    await time.setNextBlockTimestamp(start + 119);
-    await expect(bank.connect(customer).withdrawDeposit(0)).to.be.revertedWith(
-      "Your deposit has not reached maturity.",
-    );
-    await time.setNextBlockTimestamp(start + 120);
+    await time.setNextBlockTimestamp(start + 299);
     await expect(bank.connect(customer).withdrawDeposit(0))
       .to.emit(bank, "WithdrawalMade")
-      .withArgs(customer.address, 0, 10001n, 200n, start + 120);
-    expect(await bank.totalReserves()).to.equal(0n);
+      .withArgs(customer.address, 0, 10001n, 0n, start + 299)
+      .and.to.emit(bank, "EarlyWithdrawalFeeCharged")
+      .withArgs(customer.address, 0, 500n, 500n, 9501n, start + 299);
+    expect(await bank.totalReserves()).to.equal(500n);
+  });
+  it("switches from early fee to mature interest at the 300-second boundary", async () => {
+    const { bank, start, customer } = await loadFixture(opened);
+    await bank.addReserves({ value: 500n });
+    await bank.connect(customer).deposit({ value: 10001n });
+    const second = Number(
+      (await bank.getDeposit(customer.address, 1)).depositTimestamp,
+    );
+    await time.setNextBlockTimestamp(second + 299);
+    await expect(bank.connect(customer).withdrawDeposit(1))
+      .to.emit(bank, "EarlyWithdrawalFeeCharged")
+      .withArgs(customer.address, 1, 500n, 500n, 9501n, second + 299);
+    await time.setNextBlockTimestamp(second + 300);
+    await expect(bank.connect(customer).withdrawDeposit(0))
+      .to.emit(bank, "WithdrawalMade")
+      .withArgs(customer.address, 0, 10001n, 500n, second + 300);
+    expect(await bank.totalReserves()).to.equal(500n);
+    expect(start).to.be.lessThan(second);
   });
   it("keeps the original deposit after a reserve shortfall, pause and customer revocation", async () => {
     const { bank, start, customer, admin } = await loadFixture(opened);
     const withdraw = () => bank.connect(customer).withdrawDeposit(0);
-    await time.increaseTo(start + 120);
+    await time.setNextBlockTimestamp(start + 300);
     await expect(withdraw()).to.be.revertedWith(
       "Insufficient reserves to cover interest.",
     );
@@ -48,11 +64,11 @@ describe("Classroom deposit boundaries", function () {
       false,
     );
     await bank.connect(admin).addAuthorizedUser(customer.address);
-    await bank.addReserves({ value: 500n });
-    await time.setNextBlockTimestamp(start + 300);
+    await bank.addReserves({ value: 600n });
+    await time.setNextBlockTimestamp(start + 400);
     await expect(withdraw())
       .to.emit(bank, "WithdrawalMade")
-      .withArgs(customer.address, 0, 10001n, 500n, start + 300);
+      .withArgs(customer.address, 0, 10001n, 600n, start + 400);
   });
   it("requires explicit customer authorization for staff", async () => {
     const { bank, owner, admin } = await loadFixture(opened);

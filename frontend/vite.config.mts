@@ -6,6 +6,7 @@ export default defineConfig({
   root: fileURLToPath(new URL(".", import.meta.url)),
   publicDir: "../.local/8545/public",
   plugins: [react(), tailwindcss()],
+  css: { postcss: { plugins: [] } },
   build: {
     rollupOptions: { output: { manualChunks: { ethereum: ["ethers"] } } },
   },

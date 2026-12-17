@@ -157,7 +157,7 @@ async function run() {
     expect((await bank.getDeposit(address, 0)).amount).toBe(
       ethers.parseEther("1"),
     );
-    await provider.send("evm_increaseTime", [180]);
+    await provider.send("evm_increaseTime", [300]);
     await provider.send("evm_mine", []);
     await page.getByRole("link", { name: "View deposit" }).click();
     await button("Withdraw").click();

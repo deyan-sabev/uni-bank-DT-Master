@@ -31,6 +31,10 @@ export type Deposit = {
   maturity: number;
   closed: boolean;
   interest: bigint;
+  earlyFeeBP: bigint;
+  early: boolean;
+  fee: bigint;
+  payout: bigint;
 };
 export type Entry = {
   hash: string;
@@ -43,6 +47,12 @@ export type Entry = {
   interest: bigint;
   deposit?: number;
   rate?: bigint;
+  previousRate?: bigint;
+  feeBP?: bigint;
+  previousFeeBP?: bigint;
+  fee?: bigint;
+  netPayout?: bigint;
+  payout?: bigint;
 };
 export type Call = {
   method: string;
@@ -67,6 +77,54 @@ export const date = (sec: number) =>
   });
 export const parseAmount = (s: string) =>
   /^\d{1,20}(\.\d{1,18})?$/.test(s) ? parseEther(s) : 0n;
+
+/**
+ * Project an open deposit's preview to a live clock value. The contract uses
+ * block.timestamp, so elapsed whole minutes, maturity and payouts follow the
+ * same integer math here while the UI ticks between mined blocks.
+ */
+export function previewDepositAt(d: Deposit, now: number): Deposit {
+  if (d.closed) return d;
+  if (now < d.maturity) {
+    const fee = (d.principal * d.earlyFeeBP) / 10000n;
+    return {
+      ...d,
+      early: true,
+      interest: 0n,
+      fee,
+      payout: d.principal - fee,
+    };
+  }
+  const minutes = BigInt(Math.max(0, Math.floor((now - d.opened) / 60)));
+  const interest = ((d.principal * d.rate) / 10000n) * minutes;
+  return {
+    ...d,
+    early: false,
+    interest,
+    fee: 0n,
+    payout: d.principal + interest,
+  };
+}
+
+export function projectBank(bank: Bank, now: number): Bank {
+  return {
+    ...bank,
+    time: now,
+    deposits: bank.deposits.map((d) => previewDepositAt(d, now)),
+  };
+}
+
+export function formatCountdown(seconds: number) {
+  const value = Math.max(0, Math.floor(seconds));
+  return `${Math.floor(value / 60)}:${String(value % 60).padStart(2, "0")}`;
+}
+
+/** Seconds until interest grows for a mature, open deposit. */
+export function nextInterestIn(d: Deposit, now: number) {
+  if (d.closed || now < d.maturity) return undefined;
+  const elapsedMinutes = Math.max(0, Math.floor((now - d.opened) / 60));
+  return d.opened + (elapsedMinutes + 1) * 60 - now;
+}
 export function explain(error: unknown): string {
   const e = error as {
     code?: string | number;
@@ -126,7 +184,26 @@ export function client(wallet: Wallet, config: Deployment, address: string) {
         amount: a.amount ?? a.principal ?? 0n,
         interest: a.interest ?? 0n,
         rate: a.newRateBP ?? a.rateBP,
+        previousRate: a.oldRateBP,
+        feeBP: a.feeBP ?? a.newFeeBP,
+        previousFeeBP: a.oldFeeBP,
+        fee: a.fee,
+        netPayout: a.netPayout,
       });
+    }
+    // An early withdrawal emits WithdrawalMade followed by
+    // EarlyWithdrawalFeeCharged. Attach the net payout to the withdrawal so the
+    // activity list shows what the user actually received.
+    for (const charged of batch) {
+      if (charged.type !== "EarlyWithdrawalFeeCharged") continue;
+      const withdrawal = batch.find(
+        (e) =>
+          e.type === "WithdrawalMade" &&
+          e.hash === charged.hash &&
+          e.deposit === charged.deposit,
+      );
+      if (withdrawal && charged.netPayout !== undefined)
+        withdrawal.payout = charged.netPayout;
     }
     entries.push(...batch);
     last = to;
@@ -139,10 +216,14 @@ export function client(wallet: Wallet, config: Deployment, address: string) {
     const [
       owner,
       admin,
-      authorized,
+      authorizedUsers,
       active,
+      totalReserves,
       reserves,
+      contractBalance,
       rate,
+      earlyFee,
+      maxEarlyFee,
       lock,
       balance,
       count,
@@ -152,7 +233,11 @@ export function client(wallet: Wallet, config: Deployment, address: string) {
       bank.authorizedUsers(address, opts),
       bank.active(opts),
       bank.totalReserves(opts),
+      bank.getReserves(opts),
+      bank.getEthBalance(opts),
       bank.interestRatePerMinuteBP(opts),
+      bank.earlyWithdrawalFeeBP(opts),
+      bank.MAX_EARLY_WITHDRAWAL_FEE_BP(opts),
       bank.DEPOSIT_LOCK_MINUTES(opts),
       provider.getBalance(address, block.number),
       bank.getUserDepositsCount(address, opts),
@@ -166,16 +251,25 @@ export function client(wallet: Wallet, config: Deployment, address: string) {
       bigint,
       bigint,
       bigint,
+      bigint,
+      bigint,
+      bigint,
+      bigint,
     ];
+    const isOwner = owner.toLowerCase() === address.toLowerCase();
     await history(block.number);
     const deposits: Deposit[] = await Promise.all(
       Array.from({ length: Number(count) }, async (_, id) => {
-        const [principal, opened, bp, minutes, closed] = await bank.getDeposit(
-          address,
-          id,
-          opts,
-        );
-        const payout = closed
+        const [principal, opened, bp, minutes, closed, earlyFeeBP] =
+          (await bank.getDeposit(address, id, opts)) as [
+            bigint,
+            bigint,
+            bigint,
+            bigint,
+            boolean,
+            bigint,
+          ];
+        const withdrawal = closed
           ? entries.find(
               (e) =>
                 e.account === address &&
@@ -183,6 +277,39 @@ export function client(wallet: Wallet, config: Deployment, address: string) {
                 e.type === "WithdrawalMade",
             )
           : undefined;
+        const charged = closed
+          ? entries.find(
+              (e) =>
+                e.account === address &&
+                e.deposit === id &&
+                e.type === "EarlyWithdrawalFeeCharged",
+            )
+          : undefined;
+        let early = false;
+        let interest = 0n;
+        let fee = 0n;
+        let payout = principal;
+        if (closed) {
+          interest = withdrawal?.interest ?? 0n;
+          fee = charged?.fee ?? 0n;
+          early = !!charged;
+          payout =
+            charged?.netPayout ??
+            withdrawal?.payout ??
+            principal + interest - fee;
+        } else {
+          const [previewEarly, previewInterest, previewFee, previewPayout] =
+            (await bank.previewWithdrawal(address, id, opts)) as [
+              boolean,
+              bigint,
+              bigint,
+              bigint,
+            ];
+          early = previewEarly;
+          interest = previewInterest;
+          fee = previewFee;
+          payout = previewPayout;
+        }
         return {
           id,
           principal,
@@ -190,20 +317,29 @@ export function client(wallet: Wallet, config: Deployment, address: string) {
           opened: Number(opened),
           maturity: Number(opened + minutes * 60n),
           closed,
-          interest: closed
-            ? (payout?.interest ?? 0n)
-            : await bank.previewInterest(address, id, opts),
+          interest,
+          earlyFeeBP,
+          early,
+          fee,
+          payout,
         };
       }),
     );
     return {
       address,
-      owner: owner === address,
+      owner: isOwner,
+      ownerAddress: owner,
       admin,
-      authorized,
+      authorizedUsers,
+      authorized: authorizedUsers,
       active,
       reserves,
+      totalReserves,
+      contractBalance,
+      depositsCount: Number(count),
       rate,
+      earlyFee,
+      maxEarlyFee,
       lock,
       balance,
       time: block.timestamp,
@@ -239,9 +375,9 @@ export function blocked(bank: Bank, deposit?: Deposit) {
     return "The bank is inactive. Deposits and withdrawals are paused.";
   if (!bank.authorized)
     return "This wallet is not authorized for deposits or withdrawals. Contact a bank administrator.";
-  if (deposit && bank.time < deposit.maturity)
-    return "Withdrawal opens at maturity.";
-  if (deposit && bank.reserves < deposit.interest)
+  // Early withdrawals earn no interest and are never limited by reserves.
+  // Only matured withdrawals need the reserves to cover the interest.
+  if (deposit && !deposit.early && bank.reserves < deposit.interest)
     return "The bank has insufficient reserves to pay the interest. Contact the bank owner.";
   return "";
 }
@@ -249,8 +385,11 @@ export function available(bank: Bank) {
   let remaining = bank.reserves,
     total = 0n;
   for (const d of bank.deposits) {
-    if (!blocked(bank, d) && remaining >= d.interest) {
-      total += d.principal + d.interest;
+    if (blocked(bank, d)) continue;
+    if (d.early) {
+      total += d.payout;
+    } else if (remaining >= d.interest) {
+      total += d.payout;
       remaining -= d.interest;
     }
   }

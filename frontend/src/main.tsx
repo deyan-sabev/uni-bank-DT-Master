@@ -33,7 +33,7 @@ import {
   Receipt,
 } from "./customer";
 import { Admin } from "./admin";
-import { short, eth, type Deployment } from "./bank";
+import { short, eth, pct, type Deployment } from "./bank";
 import logo from "./logo.svg";
 import "@fontsource-variable/inter";
 import "./styles.css";
@@ -257,7 +257,7 @@ function Connection() {
             {[
               b.owner && "Owner",
               b.admin && "Administrator",
-              b.authorized && "Customer",
+              b.authorized && "Deposit / Withdraw",
             ]
               .filter(Boolean)
               .join(", ") || "Read only"}
@@ -272,6 +272,35 @@ function Connection() {
           <LogOut />
           Disconnect
         </button>
+      </section>
+      <section className="box">
+        <h2>Contract view functions</h2>
+        <dl>
+          <dt>owner()</dt>
+          <dd title={b.ownerAddress}>{b.ownerAddress || "Unavailable"}</dd>
+          <dt>active()</dt>
+          <dd>{String(b.active)}</dd>
+          <dt>getEthBalance()</dt>
+          <dd>{eth(b.contractBalance)}</dd>
+          <dt>getReserves()</dt>
+          <dd>{eth(b.reserves)}</dd>
+          <dt>totalReserves()</dt>
+          <dd>{eth(b.totalReserves)}</dd>
+          <dt>interestRatePerMinuteBP()</dt>
+          <dd>{pct(b.rate)}</dd>
+          <dt>earlyWithdrawalFeeBP()</dt>
+          <dd>{pct(b.earlyFee)}</dd>
+          <dt>MAX_EARLY_WITHDRAWAL_FEE_BP()</dt>
+          <dd>{b.maxEarlyFee.toString()} BP</dd>
+          <dt>DEPOSIT_LOCK_MINUTES()</dt>
+          <dd>{String(b.lock)} minutes</dd>
+          <dt>admins(address)</dt>
+          <dd>{String(b.admin)}</dd>
+          <dt>authorizedUsers(address)</dt>
+          <dd>{String(b.authorizedUsers)}</dd>
+          <dt>getUserDepositsCount(address)</dt>
+          <dd>{b.depositsCount}</dd>
+        </dl>
       </section>
     </div>
   );

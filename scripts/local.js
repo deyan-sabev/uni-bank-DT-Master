@@ -115,6 +115,8 @@ async function setup(port, action) {
       if (!(await bank.active())) await send(bank.setBankStatus(true));
       if ((await bank.interestRatePerMinuteBP()) === 0n)
         await send(bank.setInterestRatePerMinuteBP(100));
+      if ((await bank.earlyWithdrawalFeeBP()) === 0n)
+        await send(bank.setEarlyWithdrawalFeeBP(500));
       if ((await bank.totalReserves()) === 0n)
         await send(bank.addReserves({ value: ethers.parseEther("50") }));
       if (!(await bank.admins(admin.address)))
@@ -147,7 +149,7 @@ async function startStack({ test = false } = {}) {
   let node, server;
   try {
     try {
-      node = await startNode(port, !test);
+      node = await startNode(port, !test, !test);
     } catch (e) {
       if (test || e.code !== "EADDRINUSE") throw e;
     }

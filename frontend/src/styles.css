@@ -338,7 +338,7 @@ footer {
   margin: 0;
   padding: 4px 28px;
   display: grid;
-  grid-template-rows: 1fr 1fr;
+  grid-template-rows: repeat(3, 1fr);
 }
 .metrics > div {
   color: var(--muted);
@@ -449,6 +449,12 @@ i {
   background: #eef1f7;
   color: #545f73;
 }
+.status small {
+  font-size: 11px;
+  font-weight: 520;
+  opacity: 0.82;
+  white-space: nowrap;
+}
 .status svg {
   width: 13px;
   height: 13px;
@@ -541,6 +547,37 @@ input[inputmode="decimal"] {
 .filters label {
   margin: 0;
   flex: 1 1 158px;
+}
+.filters .dateFilter {
+  flex: 1 1 158px;
+}
+.dateField {
+  position: relative;
+}
+.dateField input[type="text"] {
+  padding-right: 44px;
+}
+.dateButton {
+  position: absolute;
+  right: 10px;
+  bottom: 9px;
+  color: #72829b;
+  padding: 3px;
+}
+.filters .dateButton {
+  margin-top: 0;
+}
+.nativeDate {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  pointer-events: none;
 }
 .filters button {
   margin-top: 26px;

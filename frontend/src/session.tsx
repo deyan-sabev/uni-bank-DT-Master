@@ -5,6 +5,7 @@ import {
   useState,
   useRef,
   useCallback,
+  useMemo,
   type ReactNode,
 } from "react";
 import { getAddress } from "ethers";
@@ -12,6 +13,7 @@ import { useNavigate } from "react-router";
 import {
   client,
   explain,
+  projectBank,
   type Deployment,
   type Client,
   type Bank,
@@ -115,6 +117,13 @@ type Session = {
 };
 const Context = createContext<Session | null>(null);
 export const useBank = () => useContext(Context)!;
+
+// Empty Hardhat interval blocks should not trigger a full contract reload.
+// A transaction or a large timestamp jump still updates the snapshot promptly,
+// while the local clock handles second-by-second countdowns and whole-minute
+// interest changes without RPC calls.
+const SYNC_INTERVAL_MS = 5000;
+const MAX_CLOCK_DRIFT_SECONDS = 5;
 export function SessionProvider({
   config,
   address,
@@ -128,6 +137,7 @@ export function SessionProvider({
 }) {
   const [api] = useState(() => client(window.ethereum!, config, address));
   const [bank, setBank] = useState<Bank>();
+  const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
   const [error, setError] = useState("");
   const [txError, setTxError] = useState("");
   const [pending, setPending] = useState("");
@@ -135,33 +145,117 @@ export function SessionProvider({
   const alive = useRef(true);
   const navigate = useNavigate();
   const force = useRef(true);
+  const clock = useRef({ time: 0, wall: 0, synced: false });
+  const kick = useRef<() => void>(() => {});
   useEffect(() => {
     let timer: number;
     let last = -1;
-    async function refresh() {
+    let running = false;
+    let queued = false;
+    let stopped = false;
+    alive.current = true;
+
+    async function sync() {
       try {
         const height = await api.provider.getBlockNumber();
-        if (height !== last || force.current) {
+        let changed = force.current || last < 0 || height < last;
+        if (!changed && height > last) {
+          const blocks = await Promise.all(
+            Array.from({ length: height - last }, (_, i) =>
+              api.provider.getBlock(last + 1 + i),
+            ),
+          );
+          const latest = blocks[blocks.length - 1];
+          const projected = clock.current.synced
+            ? clock.current.time +
+              Math.floor(
+                Math.max(0, Date.now() - clock.current.wall) / 1000,
+              )
+            : undefined;
+          const jumped =
+            !!latest &&
+            projected !== undefined &&
+            Math.abs(latest.timestamp - projected) > MAX_CLOCK_DRIFT_SECONDS;
+          changed =
+            jumped ||
+            blocks.some((block) => !block || block.transactions.length > 0);
+          if (!changed) last = height;
+        }
+        if (changed) {
           force.current = false;
           const snapshot = await api.read();
           if (!alive.current) return;
           last = snapshot.block;
+          clock.current = {
+            time: snapshot.time,
+            wall: Date.now(),
+            synced: true,
+          };
+          setNow(snapshot.time);
           setBank(snapshot);
           setError("");
         }
       } catch (e) {
         force.current = true;
-        setError(explain(e));
+        if (alive.current) setError(explain(e));
       }
-      if (alive.current) timer = window.setTimeout(refresh, 1000);
     }
-    void refresh();
+
+    async function loop() {
+      if (stopped) return;
+      if (running) {
+        queued = true;
+        return;
+      }
+      running = true;
+      await sync();
+      running = false;
+      if (stopped || !alive.current) return;
+      if (queued) {
+        queued = false;
+        void loop();
+        return;
+      }
+      clearTimeout(timer);
+      timer = window.setTimeout(loop, SYNC_INTERVAL_MS);
+    }
+
+    function wake() {
+      clearTimeout(timer);
+      void loop();
+    }
+
+    kick.current = wake;
+    void loop();
+    const visibility = () => {
+      if (document.visibilityState === "visible") wake();
+    };
+    document.addEventListener("visibilitychange", visibility);
     return () => {
+      stopped = true;
       alive.current = false;
       clearTimeout(timer);
+      document.removeEventListener("visibilitychange", visibility);
+      kick.current = () => {};
       api.provider.destroy();
     };
   }, [api]);
+  useEffect(() => {
+    let timer: number;
+    function tick() {
+      if (clock.current.synced) {
+        const elapsed = Math.max(0, Date.now() - clock.current.wall);
+        setNow(clock.current.time + Math.floor(elapsed / 1000));
+      }
+      timer = window.setTimeout(tick, 1000 - (Date.now() % 1000) + 20);
+    }
+    tick();
+    return () => clearTimeout(timer);
+  }, []);
+  const live = useMemo(
+    () => (bank ? projectBank(bank, now) : undefined),
+    [bank, now],
+  );
   async function send(call: Call) {
     if (submitting.current || error) return;
     submitting.current = true;
@@ -173,6 +267,7 @@ export function SessionProvider({
       const receipt = await tx.wait();
       if (!alive.current || !receipt) return;
       force.current = true;
+      kick.current();
       navigate("/receipt/" + receipt.hash);
     } catch (e) {
       if (alive.current) setTxError(explain(e));
@@ -181,7 +276,7 @@ export function SessionProvider({
       setPending("");
     }
   }
-  if (!bank)
+  if (!live)
     return (
       <main className="shell">
         <div role="status">{error || "Loading account…"}</div>
@@ -191,7 +286,7 @@ export function SessionProvider({
       </main>
     );
   return (
-    <Context.Provider value={{ bank, api, send, pending, config, logout }}>
+    <Context.Provider value={{ bank: live, api, send, pending, config, logout }}>
       {error && (
         <div role="alert" className="notice">
           Data may be out of date. {error} Retrying…

@@ -118,7 +118,7 @@ The test suite includes **9 major base test categories** and **7 Team 3 test gro
 - ✅ Return correct contract balance
 - ✅ Return correct reserves
 - ✅ Return correct deposit count
-- ✅ Preview interest correctly
+- ✅ Return correct interest rate
 
 ### 8. 🛡️ Security Features (2 tests)
 - ✅ Reject direct ETH transfers

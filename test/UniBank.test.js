@@ -3,7 +3,7 @@
  *
  * Baseline expectations that CHANGE in the Team 3 variant (marked "TEAM 3 CHANGE" below):
  *  1. DEPOSIT_LOCK_MINUTES is 5 (was 2)                         -> deployment + snapshot tests
- *  2. getDeposit() has a 6th value (early fee snapshot); maturityPeriodMinutes is 5
+ *  2. getDeposit() has a 6th value (early withdrawal fee); maturityPeriodMinutes is 5
  *  3. Withdrawing before maturity is NOT rejected any more: it is allowed, pays no
  *     interest and withholds the fee -> "before maturity" test now checks that behaviour
  *  4. Tests that withdrew after exactly 2 minutes and expected interest now wait 5 minutes,
@@ -470,16 +470,16 @@ describe("UniBank Contract - Complete Test Suite", function () {
       console.log(`    ✅ Deposit count: ${count}`);
     });
 
-    it("Should preview interest correctly", async function () {
+    it("Should return correct interest", async function () {
       await uniBank.connect(user1).deposit({ value: toWei(1) });
       
       await time.increase(10 * 60); // 10 minutes
       
-      const interest = await uniBank.previewInterest(user1.address, 0);
+      const interest = await uniBank.getInterest(user1.address, 0);
       const expectedInterest = toWei(0.1); // 1 ETH * 1% * 10 minutes
       
       expect(interest).to.be.closeTo(expectedInterest, toWei(0.001));
-      console.log(`    ✅ Preview interest: ${fromWei(interest)} ETH`);
+      console.log(`    ✅ Interest: ${fromWei(interest)} ETH`);
     });
   });
 

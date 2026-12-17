@@ -171,7 +171,7 @@ OWNER (Deployer)
 - **"Fee must be between 0 and 10000 BP."**: Enter an early withdrawal fee from 0 to 10,000 BP
 - **"Deposit already withdrawn."**: Each deposit can be withdrawn only once
 - **"Insufficient reserves to cover interest"**: Owner needs to add more reserves (only mature withdrawals can fail this way)
-- **"I received less than I deposited"**: The deposit was withdrawn early; check the early fee snapshot and the `EarlyWithdrawalFeeCharged` event
+- **"I received less than I deposited"**: The deposit was withdrawn early; check the early withdrawn fee and the `EarlyWithdrawalFeeCharged` event
 - **"Insufficient funds"**: Not enough ETH in wallet
 
 ### Contract Address Issues

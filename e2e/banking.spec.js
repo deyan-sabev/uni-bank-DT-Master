@@ -14,7 +14,7 @@ async function review(page, amount) {
   await expect(button(page, "Confirm in MetaMask")).toBeEnabled();
 }
 async function confirm(page, label = "Confirm in MetaMask") {
-  await button(page, label).click();
+  await page.locator("button.primary").filter({ hasText: label }).click();
   await expect(page.getByText("Confirmed", { exact: true })).toBeVisible();
   await expect(
     page.getByText("Network fee", { exact: true }).locator("+dd"),
@@ -72,7 +72,8 @@ for (const mobile of [false, true])
         before - wei("1") - depositTx.fee,
       );
       await link(page, "View deposit").click();
-      await expect(button(page, "Withdraw")).toBeDisabled();
+      await expect(page.getByText("Early payout (no interest)")).toBeVisible();
+      await expect(button(page, "Withdraw early")).toBeEnabled();
       await mine(300);
       await expect(page.getByText("0.05 ETH", { exact: true })).toBeVisible();
       await button(page, "Withdraw").click();
@@ -87,7 +88,7 @@ for (const mobile of [false, true])
       expect(await bank.totalReserves()).toBe(wei("49.95"));
       await link(page, "View deposit").click();
       await expect(page.getByText("Closed", { exact: true })).toBeVisible();
-      await expect(button(page, "Withdraw")).toHaveCount(0);
+      await expect(page.getByRole("button", { name: /^Withdraw/ })).toHaveCount(0);
       await nav(page, "Transactions");
       await page.getByLabel("Type").selectOption("WithdrawalMade");
       await expect(page.locator(".activity")).toHaveCount(1);
@@ -127,18 +128,21 @@ test("E12 E13 E15 owner controls and independent permissions", async ({
   await nav(page, "Administration");
   await confirm(page, "Activate bank");
   expect(await bank.active()).toBe(true);
+  await nav(page, "Dashboard");
   await nav(page, "Administration");
   await button(page, "Reserves").click();
   await page.getByLabel("Amount in ETH").fill("5");
   await confirm(page, "Add reserves");
   expect(await bank.totalReserves()).toBe(wei("55"));
+  await nav(page, "Dashboard");
   await nav(page, "Administration");
-  await button(page, "Administrators").click();
+  await button(page, "Add administrator").click();
   await page.getByLabel("Wallet address").fill(accounts[4].address);
   await confirm(page, "Add administrator");
   expect(await bank.admins(accounts[4].address)).toBe(true);
+  await nav(page, "Dashboard");
   await nav(page, "Administration");
-  await button(page, "Administrators").click();
+  await button(page, "Add administrator").click();
   await page
     .locator(".roster")
     .filter({ hasText: accounts[4].address })
@@ -156,11 +160,11 @@ test("E09 E14 administrator authorizes a customer and changes rates between depo
   const who = accounts[4].address;
   await wallet.connect(1);
   await nav(page, "Administration");
-  await expect(button(page, "Deactivate bank")).toHaveCount(0);
-  await expect(button(page, "Reserves")).toHaveCount(0);
-  await button(page, "Customers").click();
+  await expect(page.getByText(/Deactivate bank/)).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Reserves" })).toHaveCount(0);
+  await button(page, "Authorize user").click();
   await page.getByLabel("Wallet address").fill(who);
-  await confirm(page, "Authorize customer");
+  await confirm(page, "Authorize user");
   expect(await bank.authorizedUsers(who)).toBe(true);
   await nav(page, "Dashboard");
   await wallet.switch(4);
@@ -179,35 +183,35 @@ test("E09 E14 administrator authorizes a customer and changes rates between depo
   await expect(page.getByText("Welcome, Guest")).toBeVisible();
   await review(page, "2");
   await confirm(page);
-  await lab.mine(180);
+  await lab.mine(300);
   await nav(page, "My deposits");
   await expect(page.locator(".depositGrid.row").first()).toContainText(
-    "0.12 ETH",
+    "0.20 ETH",
   );
   await expect(page.locator(".depositGrid.row").last()).toContainText(
-    "0.06 ETH",
+    "0.10 ETH",
   );
   await page.locator(".depositGrid.row").first().click();
   await button(page, "Withdraw").click();
   await confirm(page);
   expect((await bank.getDeposit(who, 1)).withdrawn).toBe(true);
-  expect(await bank.totalReserves()).toBe(wei("49.88"));
+  expect(await bank.totalReserves()).toBe(wei("49.80"));
   await nav(page, "Dashboard");
   await wallet.switch(1);
   await nav(page, "Administration");
-  await button(page, "Customers").click();
+  await button(page, "Authorize user").click();
   await page
     .locator(".roster")
     .filter({ hasText: who })
     .getByRole("button")
     .click();
-  await confirm(page, "Remove customer");
+  await confirm(page, "Remove user");
   expect(await bank.authorizedUsers(who)).toBe(false);
   await nav(page, "Dashboard");
   await wallet.switch(4);
   await expect(page.getByText(/not authorized/)).toBeVisible();
   await page.locator(".depositGrid.row").click();
-  await expect(button(page, "Withdraw")).toBeDisabled();
+  await expect(page.getByRole("button", { name: /^Withdraw/ })).toBeDisabled();
 });
 test("E16 matured but unfunded withdrawal, then reserve top-up", async ({
   wallet,
@@ -221,6 +225,44 @@ test("E16 matured but unfunded withdrawal, then reserve top-up", async ({
   await expect(button(page, "Withdraw")).toBeDisabled();
   await (await lab.bank.addReserves({ value: wei("30") })).wait();
   await expect(button(page, "Withdraw")).toBeEnabled();
+});
+
+test("E21 Team 3 early withdrawal fee, admin control and early exit", async ({
+  wallet,
+  page,
+  lab,
+}) => {
+  const { bank, accounts } = lab;
+  await wallet.connect(0);
+  await nav(page, "Administration");
+  await expect(page.getByText("5.00%", { exact: true }).first()).toBeVisible();
+  await button(page, "Early withdrawal fee").click();
+  const feeInput = page.getByLabel(/Basis points/);
+  await feeInput.fill("10001");
+  await expect(
+    page.getByText("Fee must be between 0 and 10000 BP."),
+  ).toBeVisible();
+  await expect(button(page, "Set early withdrawal fee")).toHaveCount(0);
+  await feeInput.fill("750");
+  await confirm(page, "Set early withdrawal fee");
+  expect(await bank.earlyWithdrawalFeeBP()).toBe(750n);
+  await wallet.switch(2);
+  await expect(page.getByText("Welcome, Alice")).toBeVisible();
+  await review(page, "1");
+  await page.getByText("7.50%", { exact: true }).first().waitFor();
+  await page.getByText("0.925 ETH", { exact: true }).waitFor();
+  await confirm(page);
+  expect(
+    (await bank.getDeposit(accounts[2].address, 2))
+      .earlyWithdrawalFeeBPAtDeposit,
+  ).toBe(750n);
+  await link(page, "View deposit").click();
+  await button(page, "Withdraw early").click();
+  await confirm(page);
+  await expect(page.getByText(/Early withdrawal fee \(7\.50%\)/)).toBeVisible();
+  await expect(page.getByText("0.925 ETH", { exact: true })).toBeVisible();
+  expect((await bank.getDeposit(accounts[2].address, 2)).withdrawn).toBe(true);
+  expect(await bank.totalReserves()).toBe(wei("50.075"));
 });
 
 test("E20 owner, administrator and customer see live changes in separate browsers", async ({
@@ -241,7 +283,7 @@ test("E20 owner, administrator and customer see live changes in separate browser
     await alice.connect(2);
     await expect(link(staff, "Administration")).toHaveCount(0);
     await nav(page, "Administration");
-    await button(page, "Administrators").click();
+    await button(page, "Add administrator").click();
     const guest = lab.accounts[4].address;
     await page.getByLabel("Wallet address").fill(guest);
     await confirm(page, "Add administrator");
@@ -256,13 +298,13 @@ test("E20 owner, administrator and customer see live changes in separate browser
     await button(customer, "Review deposit").click();
     await confirm(customer);
     await link(customer, "View deposit").click();
-    await lab.mine(180);
+    await lab.mine(300);
     await button(customer, "Withdraw").click();
     await confirm(customer);
-    await expect(customer.getByText("1.045 ETH")).toBeVisible();
+    await expect(customer.getByText("1.075 ETH")).toBeVisible();
     await nav(page, "Administration");
-    await expect(page.getByText("49.955 ETH")).toBeVisible();
-    await button(page, "Administrators").click();
+    await expect(page.getByText("49.925 ETH").first()).toBeVisible();
+    await button(page, "Add administrator").click();
     await page
       .locator(".roster")
       .filter({ hasText: guest })
