@@ -61,7 +61,7 @@ Mature (block.timestamp >= depositTime + 300 s):  interest = (principal × rateB
 - **(Team 3)** Accounting invariant: `contract balance = totalReserves + principal of all open (not withdrawn) deposits`.
 
 ### Role-Based Access Control
-- **Owner**: Can do everything (set by deployer)
+- **Owner** manages the bank and administrators. Customer access requires separate authorization.
 - **Administrator**: Can manage users and change interest rates
 - **Authorized User**: Can deposit and withdraw (must be whitelisted)
 - **(Team 3)** The owner and administrators can also change the early withdrawal fee.
