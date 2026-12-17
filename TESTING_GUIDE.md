@@ -1,286 +1,50 @@
-# UniBank Testing Guide
+# UniBank testing guide
 
-This guide explains how to run the comprehensive automated test suite for the UniBank smart contract.
+Use Node.js 24. From a clean checkout, install dependencies and the Chromium build used by Playwright.
 
-## Prerequisites
-
-- Node.js (v18 or higher recommended)
-- npm or yarn
-
-## Setup
-
-The testing environment is already configured! All dependencies have been installed.
-
-## Project Structure
-
-```
-uni-bank/
-├── contracts/
-│   └── UniBank.sol          # The smart contract
-├── test/
-│   └── UniBank.test.js      # Comprehensive test suite
-├── hardhat.config.js        # Hardhat configuration
-├── package.json             # NPM configuration
-└── README.md                # General documentation
+```sh
+npm ci
+npx playwright install chromium
+npm run test:all
+npm run build
 ```
 
-## Running Tests
+On Linux CI machines use `npx playwright install --with-deps chromium` to install browser prerequisites as well.
 
-### Run All Tests
+## Automated checks
 
-```bash
-npm test
-```
+| Command | Coverage |
+| --- | --- |
+| `npm test` | Original 39 contract cases plus exact maturity, pause and revocation recovery, and independent permissions |
+| `npm run test:ui` | Vitest and React Testing Library check amount precision, permissions, review, fee failures, empty states and maturity |
+| `npm run test:e2e` | Playwright drives Chromium against the real Solidity contract on a fresh isolated node |
+| `npm run test:all` | All three automated layers in order |
+| `npm run test:wallet -- --check-extension` | Separately verifies that the real MetaMask extension loads and injects its provider |
 
-This will run all 40+ test cases covering every requirement.
+The browser suite uses the same deployment and seed routines as the classroom. One worker manages its own ephemeral ports. Each case restores a Hardhat snapshot. A test-only browser provider forwards RPC calls to that node, selects a test account and can simulate rejection or disconnection. Production code has no signer shortcut. The test clock advances by mining blocks. Amount checks include transaction fees and reserve movements.
 
-### Run Tests with Verbose Output
+The test titles map the planned E01–E20 scenarios to customer, administrator and owner journeys. Desktop and mobile run the same deposit and withdrawal workflow. Mobile tests use a narrow Chromium viewport. They do not operate the native MetaMask mobile app.
 
-```bash
-npm run test:verbose
-```
+Run `npm run test:e2e -- --grep E16` to isolate the reserve-shortfall scenario. On failure, see `test-results/` and open the saved trace with `npx playwright show-trace <trace.zip>`.
 
-### Compile Contract Only
+## Real wallet smoke test
 
-```bash
-npm run compile
-```
+Run `npm run test:wallet` separately in an interactive terminal on a desktop with Chromium installed through Playwright and the `unzip` command available. The first run downloads MetaMask 12.20.1 from the project's GitHub release, verifies the pinned archive digest and caches the unpacked extension under `.local/`. This pinned extension is exclusively for the isolated classroom test.
 
-### Clean Build Artifacts
+The script opens a new temporary Chromium profile and a separate local blockchain. Follow the prompts in the terminal.
 
-```bash
-npm run clean
-```
+1. Complete onboarding in the MetaMask tab using a **new disposable wallet**. Do not import a personal wallet. Return to the terminal and press Enter.
+2. Approve connection to UniBank and the isolated network shown in the terminal. The test verifies a block hash against its own node after funding and authorizing the disposable address.
+3. Reject the first deposit. The runner checks that the bank recorded no deposit.
+4. Approve the second deposit. Playwright checks the receipt and principal, then advances the local chain clock.
+5. Approve withdrawal. The runner verifies the withdrawn flag and reduced reserves and closes the temporary environment.
 
-## Test Coverage
+Extension injection alone does not verify signing. The interactive test passes only after completing all transaction checks. Keep this interactive step separate from unattended CI.
 
-The test suite includes **9 major test categories** covering all requirements:
+## Expected classroom behavior
 
-### 1. 🏗️ Requirement 10: Deployment (4 tests)
-- ✅ Deploy successfully with correct owner
-- ✅ Start with bank inactive
-- ✅ Initial interest rate at 0
-- ✅ Deposit lock period of 2 minutes
-
-### 2. 💰 Requirement 12: Reserve Management (4 tests)
-- ✅ Owner can add reserves
-- ✅ Non-owner cannot add reserves
-- ✅ Reject zero reserve amount
-- ✅ Track reserves separately from deposits
-
-### 3. 📊 Requirement 13: Interest Rate Management (3 tests)
-- ✅ Owner can set interest rate
-- ✅ Non-owner/non-admin cannot set rate
-- ✅ Multiple rate changes work correctly
-
-### 4. 👥 Requirements 16-18: Admin and User Management (8 tests)
-- ✅ Owner can add administrator
-- ✅ Non-owner cannot add admin
-- ✅ Owner can revoke admin rights
-- ✅ Admin can set interest rate
-- ✅ Owner can whitelist users
-- ✅ Admin can whitelist users
-- ✅ Owner/admin can remove users
-- ✅ Revoked admin cannot perform admin actions
-
-### 5. 💵 Requirements 11 & 14: Deposits with Interest Rate Snapshot (6 tests)
-- ✅ Authorized user can deposit
-- ✅ Capture interest rate snapshot at deposit time
-- ✅ Multiple deposits with different rates
-- ✅ Unauthorized user cannot deposit
-- ✅ Cannot deposit when bank inactive
-- ✅ Reject zero deposit amount
-
-### 6. 💸 Requirement 15: Withdrawals with Interest Calculation (7 tests)
-- ✅ Calculate and pay interest correctly
-- ✅ Emit WithdrawalMade event with correct values
-- ✅ Use rate from deposit time, not current rate
-- ✅ Cannot withdraw before maturity
-- ✅ Reserves decrease by interest amount
-- ✅ Block withdrawal if reserves insufficient
-- ✅ Prevent double withdrawal
-
-### 7. 🔍 View Functions (4 tests)
-- ✅ Return correct contract balance
-- ✅ Return correct reserves
-- ✅ Return correct deposit count
-- ✅ Preview interest correctly
-
-### 8. 🛡️ Security Features (2 tests)
-- ✅ Reject direct ETH transfers
-- ✅ Prevent reentrancy attacks
-
-### 9. 🎯 Complete Integration Test (1 comprehensive test)
-- ✅ Full lifecycle: deploy → setup → deposits → rate changes → withdrawals → admin revocation
-
-## Understanding Test Output
-
-### Successful Test Run
-
-```
-  UniBank Contract - Complete Test Suite
-
-    📍 Contract deployed at: 0x5FbDB2315678afecb367f032d93F642f64180aa3
-
-    🏗️  Requirement 10: Deployment
-      ✅ Owner set correctly: 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
-      ✓ Should deploy successfully with correct owner
-      ✅ Bank starts inactive
-      ✓ Should start with bank inactive
-      ✅ Initial interest rate: 0 BP
-      ✓ Should have initial interest rate at 0
-      ✅ Deposit lock: 2 minutes
-      ✓ Should have deposit lock period of 2 minutes
-
-    💰 Requirement 12: Reserve Management
-      ✅ Added reserves: 10.0 ETH
-      ✓ Should allow owner to add reserves
-      ...
-
-  40 passing (5s)
-```
-
-### Test Failure Example
-
-If a test fails, you'll see detailed error messages:
-
-```
-  1) UniBank Contract - Complete Test Suite
-       Requirement 15: Withdrawals with Interest Calculation
-         Should calculate and pay interest correctly:
-     
-     AssertionError: expected 1020000000000000000 to be close to 1050000000000000000 ± 1000000000000000
-```
-
-## Key Test Scenarios
-
-### Interest Calculation Test
-
-The test verifies:
-- 1 ETH deposited at 100 BP (1% per minute)
-- After 5 minutes: Expected interest = 0.05 ETH
-- Total payout = 1.05 ETH
-
-### Multi-Rate Deposit Test
-
-1. User deposits at 100 BP (1%)
-2. Admin changes rate to 200 BP (2%)
-3. User makes second deposit
-4. First deposit earns interest at 1%
-5. Second deposit earns interest at 2%
-
-### Admin Lifecycle Test
-
-1. Owner creates admin
-2. Admin performs actions (whitelist users, change rates)
-3. Owner revokes admin rights
-4. Former admin blocked from admin actions
-
-### Reserve Protection Test
-
-1. Large deposit made
-2. Time passes (high interest accrual)
-3. Withdrawal attempt when reserves < interest
-4. Transaction reverts with clear error
-
-## Gas Usage
-
-The tests also report gas usage for each transaction, helping you understand the cost of operations.
-
-## Troubleshooting
-
-### "Module not found" errors
-
-```bash
-npm install
-```
-
-### "Invalid opcode" or compilation errors
-
-Make sure you're using Solidity 0.8.26:
-```bash
-npm run clean
-npm run compile
-```
-
-### Tests timing out
-
-Some tests use `time.increase()` to simulate time passing. These should be fast, but if tests hang:
-- Check your Node.js version (v18+ recommended)
-- Try running individual test files
-
-### Running a specific test
-
-```bash
-npx hardhat test --grep "Should calculate and pay interest correctly"
-```
-
-## Testing Best Practices
-
-1. **Run tests before deployment**: Always run the full test suite before deploying
-2. **Check all tests pass**: All 40+ tests should pass
-3. **Review gas costs**: Check the gas usage is acceptable
-4. **Test edge cases**: The suite covers edge cases, but add more if needed
-
-## Adding New Tests
-
-To add new tests, edit `test/UniBank.test.js`:
-
-```javascript
-it("Should do something new", async function () {
-  // Arrange
-  await uniBank.setBankStatus(true);
-  await uniBank.addAuthorizedUser(user1.address);
-  
-  // Act
-  await uniBank.connect(user1).deposit({ value: toWei(1) });
-  
-  // Assert
-  const count = await uniBank.getUserDepositsCount(user1.address);
-  expect(count).to.equal(1);
-});
-```
-
-## Test Environment Details
-
-- **Framework**: Hardhat
-- **Assertion Library**: Chai
-- **Network**: Hardhat local network (in-memory)
-- **Solidity Version**: 0.8.26
-- **Test Accounts**: 5 accounts with 10,000 ETH each
-
-## Continuous Integration
-
-To run tests in CI/CD pipelines:
-
-```yaml
-# Example for GitHub Actions
-- name: Install dependencies
-  run: npm install
-  
-- name: Run tests
-  run: npm test
-```
-
-## Performance
-
-The complete test suite runs in approximately **5-10 seconds** on a modern machine.
-
-## Next Steps
-
-After all tests pass:
-1. ✅ Tests verify all requirements (10-18)
-2. ✅ Review the test output for any warnings
-3. ✅ Deploy to Remix VM (Prague) for manual testing
-4. ✅ Use README.md for manual testing scenarios
-
-## Support
-
-If you encounter issues:
-1. Check this guide
-2. Review the test code in `test/UniBank.test.js`
-3. Check Hardhat documentation: https://hardhat.org/
-
----
-
-**Happy Testing! 🚀**
+- At a rate of 100 basis points per minute, 1 ETH earns 0.05 ETH in five full minutes. A withdrawal mined then pays 1.05 ETH before gas.
+- The interest calculation rounds down in wei per minute before multiplication by elapsed minutes.
+- The withdrawal gate checks authorization, active status, maturity and sufficient reserves. Removing a customer or pausing the bank also blocks withdrawal of the principal.
+- A successful withdrawal reduces reserves by the interest paid. The original deposit stays in history.
+- A local chain is ephemeral. A fresh node requires a new deployment and seed. The automated test suite never resets the classroom chain.

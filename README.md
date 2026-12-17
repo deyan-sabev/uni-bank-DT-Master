@@ -1,3 +1,69 @@
+# UniBank 2026
+
+UniBank is a local online banking lab. Use an isolated browser profile, MetaMask and **test ETH only**. All default Hardhat accounts are publicly known. Never use them on a public network or transfer real assets to them.
+
+## Start the bank
+
+Use Node.js 24 and npm. Run these commands from the repository root.
+
+```sh
+npm ci
+npm run dev
+```
+
+Open [UniBank](http://127.0.0.1:5173). The command starts a loopback-only Hardhat node on port 8545, compiles with the locked Solidity compiler, deploys the contract, prepares the classroom accounts and serves the React app. The node mines a block every three seconds and after each transaction.
+
+The demo lives in memory. Stopping a node you started ends its session. Starting the app against an existing, seeded UniBank node reuses it without changing balances. An unrelated or unconfigured node on the same port blocks automatic startup.
+
+### Connect MetaMask
+
+1. In a separate classroom browser profile, install [MetaMask](https://metamask.io/download/) and create a disposable wallet. Keep personal wallets out of this profile.
+2. Add a custom network named **Hardhat** using RPC URL `http://127.0.0.1:8545`, chain ID `1337`, currency symbol `ETH`. Select it.
+3. For first-time account setup, use the manual startup below instead of the combined command. The first terminal displays Hardhat's public test keys. Import the key for account 2 into the classroom wallet and label it Alice. Import other roles as needed.
+4. Choose **Connect wallet** and approve access to the selected classroom accounts. Change the selected account in MetaMask to move between roles. Disconnect in UniBank ends the current tab's app session. Manage the site's permissions separately in MetaMask.
+5. After a fresh chain restart, reload UniBank. If MetaMask remembers transactions from the previous chain, clear activity and nonce data for the **classroom account on the local network only**.
+
+### Manual startup
+
+Run `npm run node` in terminal one and leave it running. In terminal two run the following.
+
+```sh
+npm run deploy
+npm run seed
+npm run dev
+```
+
+These commands reuse a deployment for the same Hardhat instance. Seeding runs once. Stopping the frontend leaves a separately started node running.
+
+| Account | Access | Starting deposits |
+| --- | --- | --- |
+| 0 | Owner | None |
+| 1 | Administrator | None |
+| 2 | Alice, authorized customer | 1.50 and 0.75 ETH |
+| 3 | Bob, authorized customer | 2 ETH |
+| 4 | Guest, read only | None |
+
+The bank starts active with 50 ETH of reserves. A rate of 100 basis points earns 1% in each whole minute. The two-minute lock is a minimum holding period. Interest keeps growing until withdrawal. Changing the rate only affects new deposits. On long-running demos the owner may need to add reserves.
+
+## Architecture
+
+The browser runs React, TypeScript, React Router and Tailwind CSS. The UI calls the typed banking client, which uses ethers v6 through MetaMask's browser provider. MetaMask handles approvals. The local Hardhat chain executes UniBank and stores deposits and roles. No application server or database is required.
+
+Deployment generates `.local/8545/public/unibank.json` with the contract interface, address, deployment block and public classroom labels. Vite serves it at `/unibank.json`. The app uses chain timestamps for maturity, queries the contract for interest, and reads events from deployment onward for statements and role lists. The interface numbers deposits from 1, while Solidity indexes each user's deposits from 0. A wallet can have several permissions. Even the owner needs customer authorization to deposit.
+
+`npm run build` type-checks and bundles the app into `frontend/dist`. Deploy first to package the local manifest with the build. When serving the build, use an SPA fallback for deep links. Refresh the manifest after a new deployment.
+
+## Classroom exercises
+
+1. As Alice, open a 1 ETH deposit. Compare the estimate, the transaction receipt and the wallet balance after the network fee. Observe the locked and matured states.
+2. As administrator, change the rate to 200 basis points. Open a second deposit as Alice. Compare the captured rates and interest over the same number of whole minutes.
+3. Remove Alice's authorization. Verify that her history remains visible and withdrawal is blocked. Restore authorization and withdraw a matured deposit. Reconcile the reserve decrease with the interest paid.
+4. As owner, deactivate the bank. Verify the customer and administrator controls, then reactivate it. Find the changes in administration activity.
+
+See [Testing guide](TESTING_GUIDE.md) for all test layers. The original Remix lab below uses an independent deployment.
+
+---
+
 # UniBank Smart Contract
 
 A simple educational banking smart contract for learning about deposits, withdrawals, interest rates, role-based access control, and reserve management.
@@ -16,7 +82,7 @@ A simple educational banking smart contract for learning about deposits, withdra
 - Withdrawals will fail if reserves are insufficient
 
 ### Role-Based Access Control
-- **Owner**: Can do everything (set by deployer)
+- **Owner** manages the bank and administrators. Customer access requires separate authorization.
 - **Administrator**: Can manage users and change interest rates
 - **Authorized User**: Can deposit and withdraw (must be whitelisted)
 

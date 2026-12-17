@@ -38,3 +38,9 @@ token.txt
 # Python
 __pycache__/
 **/__pycache__/
+
+.local/
+dist/
+test-results/
+playwright-report/
+output/playwright/
