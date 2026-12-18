@@ -13,7 +13,8 @@ typechain-types/
 
 # Environment variables
 .env
-.env.local
+.env.*
+!.env.example
 
 # Logs
 *.log
@@ -31,6 +32,16 @@ coverage.json
 *.swp
 *.swo
 *~
+
+# TypeScript build info
+*.tsbuildinfo
+
+# Linters
+.eslintcache
+
+# Deployment tooling
+.vercel/
+.netlify/
 
 # Tokens
 token.txt
